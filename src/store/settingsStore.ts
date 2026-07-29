@@ -1,0 +1,245 @@
+import { create } from 'zustand';
+import type {
+  RelayConfig,
+  GenerationSettings,
+  ImageSize,
+  ModelInfo,
+  ApiProviderType,
+} from '../types';
+import { getPresetModels, getAdapterForModel, toRelayContext } from '../api/adapters';
+
+/** 返回中转站中已启用（未被禁用）的模型列表 */
+export function getEnabledModels(relay: RelayConfig | undefined | null): ModelInfo[] {
+  if (!relay) return [];
+  const disabled = relay.disabledModelIds;
+  if (!disabled || disabled.length === 0) return relay.models;
+  const set = new Set(disabled);
+  return relay.models.filter((m) => !set.has(m.id));
+}
+
+interface SettingsState {
+  relays: RelayConfig[];
+  activeRelayId: string | null;
+  genSettings: GenerationSettings;
+  /** 正在拉取模型的 relay id 集合，用于去重 */
+  fetchingModelRelayIds: Set<string>;
+
+  addRelay: (relay: RelayConfig) => void;
+  updateRelay: (id: string, updates: Partial<RelayConfig>) => void;
+  removeRelay: (id: string) => void;
+  setActiveRelay: (id: string) => void;
+  setModels: (relayId: string, models: ModelInfo[]) => void;
+  /** 切换某个模型的启用/禁用状态 */
+  toggleModelEnabled: (relayId: string, modelId: string) => void;
+  /** 批量设置禁用模型 ID 列表 */
+  setDisabledModelIds: (relayId: string, modelIds: string[]) => void;
+  setGenSetting: <K extends keyof GenerationSettings>(
+    key: K,
+    value: GenerationSettings[K],
+  ) => void;
+  getActiveRelay: () => RelayConfig | undefined;
+  /** 拉取指定 relay 的模型列表（带去重，避免并发重复请求） */
+  fetchModels: (relayId: string, manual?: boolean) => Promise<void>;
+}
+
+/** 迁移旧版 RelayConfig 到新格式（补充 enabled / primary / modelProtocols 等字段） */
+function migrateRelay(raw: Record<string, unknown>): RelayConfig {
+  const providerType = (raw.providerType as ApiProviderType) || 'openai';
+  return {
+    id: String(raw.id || ''),
+    name: String(raw.name || ''),
+    baseUrl: String(raw.baseUrl || ''),
+    apiKey: String(raw.apiKey || ''),
+    providerType,
+    imageGenerationEndpoint: raw.imageGenerationEndpoint as string | undefined,
+    imageEditEndpoint: raw.imageEditEndpoint as string | undefined,
+    imageTaskEndpoint: raw.imageTaskEndpoint as string | undefined,
+    enabled: raw.enabled !== false,
+    primary: raw.primary === true,
+    modelProtocols: (raw.modelProtocols as RelayConfig['modelProtocols']) || {},
+    disabledModelIds: Array.isArray(raw.disabledModelIds) ? (raw.disabledModelIds as string[]) : [],
+    models: (raw.models as ModelInfo[]) || [],
+    createdAt: Number(raw.createdAt) || Date.now(),
+  };
+}
+
+function loadRelays(): RelayConfig[] {
+  try {
+    const raw = localStorage.getItem('ai-chat-relays');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, unknown>[];
+    return parsed.map(migrateRelay);
+  } catch {
+    return [];
+  }
+}
+
+function saveRelays(relays: RelayConfig[]) {
+  try {
+    localStorage.setItem('ai-chat-relays', JSON.stringify(relays));
+  } catch {
+    // localStorage 配额不足，静默忽略
+  }
+}
+
+function loadGenSettings(): GenerationSettings {
+  try {
+    const raw = localStorage.getItem('ai-chat-gen-settings');
+    return raw
+      ? JSON.parse(raw)
+      : {
+          relayId: '',
+          model: '',
+          resolution: '1024x1024' as ImageSize,
+          aspectRatio: '1:1',
+          imageCount: 1,
+        };
+  } catch {
+    return {
+      relayId: '',
+      model: '',
+      resolution: '1024x1024',
+      aspectRatio: '1:1',
+      imageCount: 1,
+    };
+  }
+}
+
+function saveGenSettings(gs: GenerationSettings) {
+  try {
+    localStorage.setItem('ai-chat-gen-settings', JSON.stringify(gs));
+  } catch {
+    // localStorage 配额不足，静默忽略
+  }
+}
+
+export const useSettingsStore = create<SettingsState>((set, get) => {
+  const relays = loadRelays();
+  const genSettings = loadGenSettings();
+
+  return {
+    relays,
+    activeRelayId: genSettings.relayId || relays[0]?.id || null,
+    genSettings,
+    fetchingModelRelayIds: new Set(),
+
+    addRelay: (relay) => {
+      set((s) => {
+        const newRelays = [...s.relays, relay];
+        saveRelays(newRelays);
+        return {
+          relays: newRelays,
+          activeRelayId: s.activeRelayId ?? relay.id,
+        };
+      });
+    },
+
+    updateRelay: (id, updates) => {
+      set((s) => {
+        // 过滤掉 undefined 值，避免 zustand 浅合并不覆盖旧值的问题
+        const cleanUpdates = Object.fromEntries(
+          Object.entries(updates).filter(([, v]) => v !== undefined),
+        );
+        const newRelays = s.relays.map((r) =>
+          r.id === id ? { ...r, ...cleanUpdates } : r,
+        );
+        saveRelays(newRelays);
+        return { relays: newRelays };
+      });
+    },
+
+    removeRelay: (id) => {
+      set((s) => {
+        const newRelays = s.relays.filter((r) => r.id !== id);
+        saveRelays(newRelays);
+        const nextActive =
+          s.activeRelayId === id ? newRelays[0]?.id ?? null : s.activeRelayId;
+        return { relays: newRelays, activeRelayId: nextActive };
+      });
+    },
+
+    setActiveRelay: (id) => {
+      set((s) => {
+        const newSettings = { ...s.genSettings, relayId: id };
+        saveGenSettings(newSettings);
+        return { activeRelayId: id, genSettings: newSettings };
+      });
+    },
+
+    setModels: (relayId, models) => {
+      set((s) => {
+        const newRelays = s.relays.map((r) =>
+          r.id === relayId ? { ...r, models } : r,
+        );
+        saveRelays(newRelays);
+        return { relays: newRelays };
+      });
+    },
+
+    toggleModelEnabled: (relayId, modelId) => {
+      set((s) => {
+        const newRelays = s.relays.map((r) => {
+          if (r.id !== relayId) return r;
+          const prev = new Set(r.disabledModelIds ?? []);
+          if (prev.has(modelId)) prev.delete(modelId);
+          else prev.add(modelId);
+          return { ...r, disabledModelIds: Array.from(prev) };
+        });
+        saveRelays(newRelays);
+        return { relays: newRelays };
+      });
+    },
+
+    setDisabledModelIds: (relayId, modelIds) => {
+      set((s) => {
+        const newRelays = s.relays.map((r) =>
+          r.id === relayId ? { ...r, disabledModelIds: modelIds } : r,
+        );
+        saveRelays(newRelays);
+        return { relays: newRelays };
+      });
+    },
+
+    setGenSetting: (key, value) => {
+      set((s) => {
+        const newSettings = { ...s.genSettings, [key]: value };
+        saveGenSettings(newSettings);
+        return { genSettings: newSettings };
+      });
+    },
+
+    getActiveRelay: () => {
+      const { relays, activeRelayId } = get();
+      return relays.find((r) => r.id === activeRelayId);
+    },
+
+    fetchModels: async (relayId, manual = false) => {
+      const { relays, fetchingModelRelayIds } = get();
+      const relay = relays.find((r) => r.id === relayId);
+      if (!relay) return;
+      // 已有模型且非手动刷新，跳过
+      if (relay.models.length > 0 && !manual) return;
+      // 去重：正在拉取中则跳过
+      if (fetchingModelRelayIds.has(relayId)) return;
+
+      const newSet = new Set(fetchingModelRelayIds);
+      newSet.add(relayId);
+      set({ fetchingModelRelayIds: newSet });
+
+      try {
+        const ctx = toRelayContext(relay);
+        const adapter = getAdapterForModel(ctx, '');
+        const models = await adapter.listModels(ctx);
+        get().setModels(relayId, models);
+      } catch {
+        const presets = getPresetModels(relay.providerType);
+        get().setModels(relayId, presets);
+      } finally {
+        const cur = get().fetchingModelRelayIds;
+        const next = new Set(cur);
+        next.delete(relayId);
+        set({ fetchingModelRelayIds: next });
+      }
+    },
+  };
+});
