@@ -1,22 +1,21 @@
 /**
- * 生产环境服务器 —— 提供 dist/ 静态文件服务 + /proxy 代理。
+ * Production server for the Vite build and the shared /proxy endpoint.
  *
- * 用法：
- *   npm run build      # 构建前端到 dist/
- *   npm run server     # 启动此服务器（默认端口 3000）
- *
- * 环境变量：
- *   PORT  监听端口（默认 3000）
+ * Usage:
+ *   npm run build
+ *   npm run server
  */
-import http from 'node:http';
 import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
 import { handleProxyRequest, isProxyRequest } from './proxy.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.join(__dirname, 'dist');
-const PORT = Number(process.env.PORT) || 3000;
+const MODULE_PATH = fileURLToPath(import.meta.url);
+const MODULE_DIR = path.dirname(MODULE_PATH);
+const DEFAULT_DIST_DIR = path.join(MODULE_DIR, 'dist');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -38,58 +37,184 @@ const MIME = {
   '.map': 'application/json; charset=utf-8',
 };
 
-const server = http.createServer(async (req, res) => {
-  // 代理请求
-  if (isProxyRequest(req)) {
-    // Node 原生 IncomingMessage 是流，可作为 async iterable
-    await handleProxyRequest(req, res);
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: http: https:",
+    "media-src 'self' blob: http: https:",
+    "connect-src 'self'",
+    "font-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; '),
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+function setSecurityHeaders(res) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
+function sendText(res, method, statusCode, message) {
+  const body = Buffer.from(message);
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Length', String(body.length));
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(method === 'HEAD' ? undefined : body);
+}
+
+function cacheControlFor(relativePath) {
+  const normalized = relativePath.replace(/\\/g, '/');
+  const isHashedAsset = /^assets\/.+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/.test(normalized);
+  return isHashedAsset
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache';
+}
+
+/** Resolve a URL path inside dist and reject decoded traversal attempts. */
+export function resolveStaticPath(requestUrl, distDir) {
+  const rawPathname = String(requestUrl || '/').split(/[?#]/, 1)[0];
+  let pathname;
+  try {
+    pathname = decodeURIComponent(rawPathname).replace(/\\/g, '/');
+  } catch {
+    const error = new Error('Malformed URL path');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (pathname.includes('\0')) {
+    const error = new Error('Malformed URL path');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const segments = pathname.split('/');
+  if (segments.includes('..')) {
+    const error = new Error('Forbidden');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  const relativePath = pathname.replace(/^\/+/, '') || 'index.html';
+  const root = path.resolve(distDir);
+  const filePath = path.resolve(root, relativePath);
+  if (filePath !== root && !filePath.startsWith(`${root}${path.sep}`)) {
+    const error = new Error('Forbidden');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  return { filePath, pathname, relativePath };
+}
+
+async function readStaticFile(requestUrl, distDir) {
+  const resolved = resolveStaticPath(requestUrl, distDir);
+  try {
+    return { ...resolved, data: await fsp.readFile(resolved.filePath) };
+  } catch (error) {
+    const hasExtension = path.posix.extname(resolved.pathname) !== '';
+    if (error?.code !== 'ENOENT' || hasExtension) throw error;
+
+    const fallbackPath = path.join(path.resolve(distDir), 'index.html');
+    return {
+      filePath: fallbackPath,
+      pathname: '/index.html',
+      relativePath: 'index.html',
+      data: await fsp.readFile(fallbackPath),
+    };
+  }
+}
+
+async function serveStatic(req, res, distDir) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendText(res, method, 405, 'Method not allowed');
     return;
   }
 
-  // 静态文件服务
-  let urlPath = (req.url || '/').split('?')[0];
-  if (urlPath === '/') urlPath = '/index.html';
-
-  // 防止路径穿越
-  const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
-  const filePath = path.join(DIST_DIR, safePath);
-
-  if (!filePath.startsWith(DIST_DIR)) {
-    res.statusCode = 403;
-    res.end('Forbidden');
-    return;
-  }
-
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      // SPA 回退到 index.html
-      if (err.code === 'ENOENT' && !path.extname(urlPath)) {
-        fs.readFile(path.join(DIST_DIR, 'index.html'), (e2, idx) => {
-          if (e2) {
-            res.statusCode = 404;
-            res.end('Not found');
-            return;
-          }
-          res.setHeader('Content-Type', MIME['.html']);
-          res.end(idx);
-        });
-        return;
-      }
-      res.statusCode = 404;
-      res.end('Not found');
+  let file;
+  try {
+    file = await readStaticFile(req.url, distDir);
+  } catch (error) {
+    if (error?.statusCode) {
+      sendText(res, method, error.statusCode, error.message);
       return;
     }
-    const ext = path.extname(filePath).toLowerCase();
-    res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
-    res.setHeader('Cache-Control', ext === '.html' ? 'no-cache' : 'public, max-age=31536000');
-    res.end(data);
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`\n  7702画布 生产服务器已启动`);
-  console.log(`  → http://localhost:${PORT}\n`);
-  if (!fs.existsSync(DIST_DIR)) {
-    console.warn(`  ⚠ 未找到 dist/ 目录，请先运行 npm run build\n`);
+    if (error?.code === 'ENOENT' || error?.code === 'EISDIR') {
+      sendText(res, method, 404, 'Not found');
+      return;
+    }
+    throw error;
   }
-});
+
+  const ext = path.extname(file.filePath).toLowerCase();
+  res.statusCode = 200;
+  res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
+  res.setHeader('Content-Length', String(file.data.length));
+  res.setHeader('Cache-Control', cacheControlFor(file.relativePath));
+  res.end(method === 'HEAD' ? undefined : file.data);
+}
+
+/** Create an unbound application server so callers and tests choose the port. */
+export function createAppServer({ distDir = DEFAULT_DIST_DIR, proxyHandler = handleProxyRequest } = {}) {
+  return http.createServer(async (req, res) => {
+    setSecurityHeaders(res);
+    try {
+      if (isProxyRequest(req)) {
+        await proxyHandler(req, res);
+        return;
+      }
+      await serveStatic(req, res, distDir);
+    } catch (error) {
+      console.error('[Server]', error instanceof Error ? error.message : error);
+      if (!res.headersSent) sendText(res, req.method || 'GET', 500, 'Internal server error');
+      else res.end();
+    }
+  });
+}
+
+function envPort(value) {
+  const port = Number(value);
+  return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : 3000;
+}
+
+/** Start the CLI production server with loopback-only binding by default. */
+export function startServer(options = {}) {
+  const localEnvPath = path.join(MODULE_DIR, '.env.local');
+  if (typeof process.loadEnvFile === 'function' && fs.existsSync(localEnvPath)) {
+    process.loadEnvFile(localEnvPath);
+  }
+
+  const distDir = options.distDir ?? DEFAULT_DIST_DIR;
+  const host = options.host ?? process.env.HOST ?? '127.0.0.1';
+  const port = options.port ?? envPort(process.env.PORT);
+  const server = createAppServer({ distDir });
+  server.listen(port, host, () => {
+    console.log(`\n  7702画布 生产服务器已启动`);
+    console.log(`  → http://${host}:${port}\n`);
+    if (!fs.existsSync(distDir)) {
+      console.warn('  ⚠ 未找到 dist/ 目录，请先运行 npm run build\n');
+    }
+    const loopbackHosts = new Set(['127.0.0.1', '::1', 'localhost']);
+    if (!loopbackHosts.has(host) && !process.env.PROXY_ALLOWED_HOSTS) {
+      console.warn('  ⚠ 服务正在非本机地址监听；建议设置 PROXY_ALLOWED_HOSTS 限制代理目标\n');
+    }
+  });
+  return server;
+}
+
+const isMainModule = process.argv[1]
+  && path.resolve(process.argv[1]).toLowerCase() === MODULE_PATH.toLowerCase();
+if (isMainModule) startServer();

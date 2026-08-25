@@ -14,7 +14,7 @@
 
 ## 快速开始
 
-要求：Node.js 20 或更高版本。
+要求：Node.js 20.19+ 或 Node.js 22.12+。
 
 ```bash
 npm install
@@ -30,7 +30,17 @@ npm run build
 npm run server
 ```
 
-默认服务地址为 `http://localhost:3000`，可通过 `PORT` 环境变量修改端口。
+默认服务仅监听本机，地址为 `http://127.0.0.1:3000`。复制 `.env.example` 为 `.env.local` 后，可以覆盖以下服务参数；Vite 开发服务器和生产服务器都会读取该文件：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HOST` | `127.0.0.1` | 监听地址；容器或局域网部署可显式改为 `0.0.0.0` |
+| `PORT` | `3000` | 监听端口 |
+| `PROXY_ALLOWED_HOSTS` | 空 | 允许代理访问的精确主机或 `主机:端口`，多个值用逗号分隔 |
+| `PROXY_MAX_BODY_MB` | `32` | 单个代理请求体上限（MB） |
+| `PROXY_TIMEOUT_MS` | `600000` | 单个上游请求超时（毫秒） |
+
+例如：`PROXY_ALLOWED_HOSTS=api.openai.com,localhost:11434`。当 `HOST` 不是本机回环地址时，强烈建议同时配置该白名单，并在外层网关增加访问控制。
 
 ## 配置模型服务
 
@@ -41,7 +51,15 @@ npm run server
 
 API Key 仅由用户在浏览器中填写并保存在本地浏览器存储中。本仓库不包含任何真实密钥，也不需要在源码中填写密钥。
 
-如需使用环境变量，可复制 `.env.example` 为 `.env.local`，并只在本地填写值。`.env*` 文件（`.env.example` 除外）已被 Git 忽略。
+## 质量检查
+
+```bash
+npm test       # Node 原生测试：代理与静态服务器
+npm run lint   # TypeScript、React 和 Node 代码检查
+npm run build  # 类型检查与生产构建
+npm run check  # 依次运行以上全部检查
+npm audit      # 依赖安全审计
+```
 
 ## 项目结构
 
@@ -54,8 +72,8 @@ src/
   types/        TypeScript 类型定义
 server.mjs      生产环境静态文件服务器
 proxy.mjs       开发和生产环境共享代理逻辑
+test/           代理与生产服务器自动化测试
 ```
-
 
 ## 技术栈
 

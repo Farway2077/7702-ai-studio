@@ -1,98 +1,259 @@
 /**
- * 共享代理逻辑 —— 供 vite dev server 和生产 server.mjs 复用。
+ * Shared proxy logic used by the Vite development server and server.mjs.
  *
- * 转发 /proxy 开头的请求到 X-Proxy-Target 指定的 baseUrl，
- * 自动处理 CORS 预检、压缩响应头修复、流式转发。
+ * Browser requests use /proxy and provide the configured provider base URL in
+ * X-Proxy-Target. This module validates the boundary, limits request resources,
+ * and preserves streaming upstream responses.
  */
 
-/** 浏览器特征头，不应转发到上游（避免 403） */
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
+
+/** Headers tied to one transport connection or supplied by the local proxy. */
 const STRIP_REQ_HEADERS = new Set([
-  'host', 'x-proxy-target', 'connection',
-  'pragma', 'cache-control',
-  'origin', 'referer',
-  'sec-fetch-mode', 'sec-fetch-site',
+  'host',
+  'x-proxy-target',
+  'connection',
+  'proxy-connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'content-length',
+  'pragma',
+  'cache-control',
+  'origin',
+  'referer',
+  'sec-fetch-mode',
+  'sec-fetch-site',
   'access-control-request-method',
   'access-control-request-headers',
 ]);
 
-/** 上游响应中不应原样写回客户端的头 */
+/** Upstream response headers that cannot be copied to a decompressed response. */
 const STRIP_RES_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'upgrade',
   'x-frame-options',
   'content-length',
-  // Node fetch 已自动解压，若把 content-encoding 写回会导致浏览器二次解压损坏
   'content-encoding',
   'transfer-encoding',
 ]);
 
-/**
- * 处理单个代理请求。兼容 Connect 中间件签名和原生 http 签名。
- * @param {any} req - 请求对象（需有 url, method, headers, 异步迭代器 body）
- * @param {any} res - 响应对象（需有 setHeader, statusCode, write, end）
- */
-export async function handleProxyRequest(req, res) {
-  // CORS 预检
+export class ProxyRequestError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.name = 'ProxyRequestError';
+    this.statusCode = statusCode;
+  }
+}
+
+function positiveNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** Read proxy limits and the optional provider host allowlist from an env map. */
+export function getProxyConfig(env = process.env) {
+  const maxBodyMb = positiveNumber(env.PROXY_MAX_BODY_MB, DEFAULT_MAX_BODY_BYTES / 1024 / 1024);
+  const allowedHosts = new Set(
+    String(env.PROXY_ALLOWED_HOSTS || '')
+      .split(',')
+      .map((host) => host.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  return {
+    allowedHosts,
+    maxBodyBytes: Math.floor(maxBodyMb * 1024 * 1024),
+    timeoutMs: Math.floor(positiveNumber(env.PROXY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)),
+  };
+}
+
+/** Build a provider URL while preserving a base path such as /openai/v1. */
+export function buildProxyTargetUrl(targetBase, requestUrl, allowedHosts = new Set()) {
+  let target;
+  try {
+    target = new URL(String(targetBase));
+  } catch {
+    throw new ProxyRequestError(400, 'X-Proxy-Target must be a valid URL');
+  }
+
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw new ProxyRequestError(400, 'X-Proxy-Target must use HTTP or HTTPS');
+  }
+  if (target.username || target.password) {
+    throw new ProxyRequestError(400, 'X-Proxy-Target must not include credentials');
+  }
+  if (target.search || target.hash) {
+    throw new ProxyRequestError(400, 'X-Proxy-Target must not include a query or fragment');
+  }
+
+  if (allowedHosts.size > 0) {
+    const hostname = target.hostname.toLowerCase();
+    const host = target.host.toLowerCase();
+    if (!allowedHosts.has(host) && !allowedHosts.has(hostname)) {
+      throw new ProxyRequestError(403, `Proxy target host is not allowed: ${host}`);
+    }
+  }
+
+  const incoming = new URL(String(requestUrl || '/'), 'http://local.proxy');
+  if (incoming.pathname !== '/proxy' && !incoming.pathname.startsWith('/proxy/')) {
+    throw new ProxyRequestError(400, 'Invalid proxy request path');
+  }
+
+  const suffix = incoming.pathname.slice('/proxy'.length);
+  const basePath = target.pathname.replace(/\/+$/, '');
+  target.pathname = suffix ? `${basePath}${suffix}` : (basePath || '/');
+  target.search = incoming.search;
+  target.hash = '';
+  return target.toString();
+}
+
+function bodyBuffer(body) {
+  if (typeof body === 'string') return Buffer.from(body);
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (typeof body === 'object' && body !== null) return Buffer.from(JSON.stringify(body));
+  return Buffer.alloc(0);
+}
+
+/** Read a parsed or streamed request body with an explicit byte ceiling. */
+export async function readRequestBody(req, maxBodyBytes) {
+  const contentLength = Number(req.headers?.['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+    throw new ProxyRequestError(413, `Proxy request body exceeds ${maxBodyBytes} bytes`);
+  }
+
+  if (req.body != null) {
+    const body = bodyBuffer(req.body);
+    if (body.length > maxBodyBytes) {
+      throw new ProxyRequestError(413, `Proxy request body exceeds ${maxBodyBytes} bytes`);
+    }
+    return body;
+  }
+
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buffer = bodyBuffer(chunk);
+    totalBytes += buffer.length;
+    if (totalBytes > maxBodyBytes) {
+      throw new ProxyRequestError(413, `Proxy request body exceeds ${maxBodyBytes} bytes`);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+function setCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+}
+
+function requestHeaders(headers) {
+  const result = {};
+  for (const [rawKey, value] of Object.entries(headers || {})) {
+    const key = rawKey.toLowerCase();
+    if (STRIP_REQ_HEADERS.has(key) || value == null) continue;
+    result[key] = Array.isArray(value) ? value.join(', ') : String(value);
+  }
+  return result;
+}
+
+/** Handle one Connect/Node HTTP proxy request. */
+export async function handleProxyRequest(req, res, overrides = {}) {
+  setCorsHeaders(res);
+
+  if (req.headers?.['sec-fetch-site'] === 'cross-site') {
+    res.statusCode = 403;
+    res.end('Cross-site proxy requests are not allowed');
+    return;
+  }
+
   if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Max-Age', '86400');
     res.statusCode = 204;
     res.end();
     return;
   }
 
-  const targetBase = req.headers['x-proxy-target'];
-  if (!targetBase) {
-    res.statusCode = 400;
-    res.end('Missing X-Proxy-Target header');
+  const method = String(req.method || 'GET').toUpperCase();
+  if (!ALLOWED_METHODS.has(method)) {
+    res.statusCode = 405;
+    res.setHeader('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.end('Method not allowed');
     return;
   }
 
-  const proxyPath = req.url.replace('/proxy', '');
-  const targetUrl = `${String(targetBase).replace(/\/$/, '')}${proxyPath}`;
+  const defaults = getProxyConfig();
+  const config = {
+    ...defaults,
+    ...overrides,
+    allowedHosts: overrides.allowedHosts ?? defaults.allowedHosts,
+  };
+  const targetBase = req.headers?.['x-proxy-target'];
+  let timeoutId;
+  let abortHandler;
+  let timedOut = false;
 
   try {
-    // 读取请求体：优先用已解析的 req.body（body-parser 等），否则从 req 流本身读取
-    const chunks = [];
-    if (req.body != null) {
-      if (typeof req.body === 'string') {
-        chunks.push(Buffer.from(req.body));
-      } else if (Buffer.isBuffer(req.body)) {
-        chunks.push(req.body);
-      } else if (typeof req.body === 'object') {
-        // body-parser 已解析为对象，需重新序列化
-        chunks.push(Buffer.from(JSON.stringify(req.body)));
-      }
-    } else {
-      // req 本身是可读流（Node IncomingMessage / vite dev 中间件）
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-      }
+    if (typeof targetBase !== 'string' || !targetBase.trim()) {
+      throw new ProxyRequestError(400, 'Missing X-Proxy-Target header');
     }
-    const body = Buffer.concat(chunks);
 
-    const headers = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (STRIP_REQ_HEADERS.has(key)) continue;
-      if (typeof value === 'string') headers[key] = value;
-    }
+    const targetUrl = buildProxyTargetUrl(targetBase, req.url, config.allowedHosts);
+    const body = method === 'GET' || method === 'HEAD'
+      ? Buffer.alloc(0)
+      : await readRequestBody(req, config.maxBodyBytes);
+
+    const controller = new AbortController();
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, config.timeoutMs);
+    abortHandler = () => controller.abort(new Error('Client aborted request'));
+    req.once?.('aborted', abortHandler);
 
     const upstream = await fetch(targetUrl, {
-      method: req.method || 'GET',
-      headers,
+      method,
+      headers: requestHeaders(req.headers),
       body: body.length > 0 ? body : undefined,
+      signal: controller.signal,
+      redirect: config.allowedHosts.size > 0 ? 'manual' : 'follow',
     });
+
+    if (
+      config.allowedHosts.size > 0
+      && upstream.status >= 300
+      && upstream.status < 400
+      && upstream.headers.has('location')
+    ) {
+      await upstream.body?.cancel();
+      throw new ProxyRequestError(
+        502,
+        'Upstream redirects are blocked while PROXY_ALLOWED_HOSTS is enabled; use the final provider URL',
+      );
+    }
 
     for (const [key, value] of upstream.headers.entries()) {
       if (STRIP_RES_HEADERS.has(key.toLowerCase())) continue;
       res.setHeader(key, value);
     }
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-    res.setHeader('Access-Control-Allow-Methods', '*');
+    setCorsHeaders(res);
     res.statusCode = upstream.status;
 
-    if (upstream.body) {
+    if (method !== 'HEAD' && upstream.body) {
       const reader = upstream.body.getReader();
       try {
         while (true) {
@@ -105,19 +266,32 @@ export async function handleProxyRequest(req, res) {
       }
     }
     res.end();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Proxy error';
-    console.error('[Proxy]', message);
+  } catch (error) {
+    const isClientError = error instanceof ProxyRequestError;
+    const message = error instanceof Error ? error.message : 'Proxy error';
+    if (!isClientError) console.error('[Proxy]', message);
+
     if (!res.headersSent) {
-      res.statusCode = 502;
-      res.end(`Proxy error: ${message}`);
+      res.statusCode = isClientError
+        ? error.statusCode
+        : (timedOut ? 504 : 502);
+      const responseMessage = timedOut ? 'Upstream request timed out' : message;
+      res.end(isClientError ? message : `Proxy error: ${responseMessage}`);
     } else {
       res.end();
     }
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (abortHandler) req.removeListener?.('aborted', abortHandler);
   }
 }
 
-/** 判断请求是否是代理请求 */
+/** Match only the /proxy endpoint boundary, not paths such as /proxying. */
 export function isProxyRequest(req) {
-  return (req.url || '').startsWith('/proxy');
+  try {
+    const pathname = new URL(String(req.url || '/'), 'http://local.proxy').pathname;
+    return pathname === '/proxy' || pathname.startsWith('/proxy/');
+  } catch {
+    return false;
+  }
 }
