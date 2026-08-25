@@ -1,3 +1,4 @@
+import { lazy, Suspense, useState } from 'react';
 import { useUIStore } from '../../store/uiStore';
 import { useThemeStore } from '../../store/themeStore';
 import Sidebar from './Sidebar';
@@ -5,9 +6,9 @@ import ChatWindow from '../chat/ChatWindow';
 import ChatInput from '../chat/ChatInput';
 import VideoGenPanel from '../video/VideoGenPanel';
 import CanvasPanel from '../canvas/CanvasPanel';
-import SettingsModal from '../settings/SettingsModal';
 import AmbientBackground from '../effects/AmbientBackground';
-import { useState } from 'react';
+
+const SettingsModal = lazy(() => import('../settings/SettingsModal'));
 
 export default function MainLayout() {
   const { appMode, chatView, setChatView, goHome } = useUIStore();
@@ -122,7 +123,19 @@ export default function MainLayout() {
         </div>
       </main>
 
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {settingsOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center" role="status">
+              <span className="surface-elevated rounded-[var(--radius-md)] px-4 py-3 text-sm text-secondary">
+                正在加载设置…
+              </span>
+            </div>
+          }
+        >
+          <SettingsModal open onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

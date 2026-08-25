@@ -24,6 +24,7 @@ export default function ParticleField() {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
     const colors = ['#22d3ee', '#a78bfa', '#f472b6', '#2dd4bf', '#fbbf24'];
 
@@ -134,18 +135,53 @@ export default function ParticleField() {
       rafRef.current = requestAnimationFrame(animate);
     };
 
+    const stopAnimation = () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
+    };
+
+    const startAnimation = () => {
+      if (rafRef.current || reducedMotion.matches || document.hidden) return;
+      rafRef.current = requestAnimationFrame(animate);
+    };
+
+    const handleResize = () => {
+      resize();
+      initParticles();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) stopAnimation();
+      else startAnimation();
+    };
+
+    const handleMotionPreference = () => {
+      if (reducedMotion.matches) {
+        stopAnimation();
+        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      } else {
+        startAnimation();
+      }
+    };
+
     resize();
     initParticles();
-    window.addEventListener('resize', () => { resize(); initParticles(); });
+    window.addEventListener('resize', handleResize);
     window.addEventListener('mousemove', handleMouseMove, { passive: true });
     window.addEventListener('mouseleave', handleMouseLeave);
-    rafRef.current = requestAnimationFrame(animate);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    reducedMotion.addEventListener('change', handleMotionPreference);
+    startAnimation();
 
     return () => {
-      cancelAnimationFrame(rafRef.current);
-      window.removeEventListener('resize', resize);
+      stopAnimation();
+      window.removeEventListener('resize', handleResize);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseleave', handleMouseLeave);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      reducedMotion.removeEventListener('change', handleMotionPreference);
     };
   }, []);
 
