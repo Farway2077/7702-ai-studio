@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useVideoStore } from '../store/videoStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { getAdapterForModel, toRelayContext } from '../api/adapters';
@@ -29,11 +29,13 @@ function findVideoUrl(result: Record<string, unknown>): string | undefined {
 }
 
 export function useVideoGen() {
-  const { addTask, updateTask, setIsGenerating } = useVideoStore();
-  const { getActiveRelay } = useSettingsStore();
+  const { tasks, addTask, updateTask, setIsGenerating } = useVideoStore();
+  const { getActiveRelay, genSettings } = useSettingsStore();
   // 每个任务独立维护 timer，避免多任务互相覆盖
   const pollControllersRef = useRef<Map<string, PollController>>(new Map());
   const consecutiveErrorsRef = useRef<Map<string, number>>(new Map());
+  const submitAbortRef = useRef<AbortController | null>(null);
+  const restoredPollingRef = useRef(false);
 
   const stopPolling = useCallback((taskId?: string) => {
     const stop = (id: string) => {
@@ -42,6 +44,7 @@ export function useVideoGen() {
         clearInterval(ctrl.intervalId);
       }
       pollControllersRef.current.delete(id);
+      consecutiveErrorsRef.current.delete(id);
     };
     if (taskId) {
       stop(taskId);
@@ -78,8 +81,11 @@ export function useVideoGen() {
             const progress = (sr.progress as number) ?? 0;
             const status = sr.status as string;
 
-            if (status === 'completed' || progress >= 100) {
-              const videoUrl = findVideoUrl(statusResult);
+            if (['completed', 'succeeded', 'done'].includes(status) || progress >= 100) {
+              let videoUrl = findVideoUrl(statusResult);
+              if (!videoUrl) {
+                videoUrl = await adapter.getVideoContent(ctx, taskId);
+              }
               if (videoUrl) {
                 updateTask(taskId, {
                   status: 'completed', progress: 100,
@@ -90,13 +96,27 @@ export function useVideoGen() {
               }
             }
 
-            if (status === 'failed' || sr.error) {
+            if (['failed', 'error', 'canceled', 'cancelled'].includes(status) || sr.error) {
               updateTask(taskId, { status: 'failed', progress: 100, error: (sr.error as string) || '视频生成失败' });
               stopPolling(taskId);
               return;
             }
-          } catch {
-            /* status 请求失败，继续更新 UI progress */
+            consecutiveErrorsRef.current.set(taskId, 0);
+          } catch (e: unknown) {
+            const errMsg = e instanceof Error ? e.message : '状态查询失败';
+            const errors = (consecutiveErrorsRef.current.get(taskId) ?? 0) + 1;
+            consecutiveErrorsRef.current.set(taskId, errors);
+            attempts++;
+            if (errors >= 5) {
+              updateTask(taskId, {
+                status: 'failed',
+                error: `连续 5 次查询失败：${errMsg}`,
+              });
+              stopPolling(taskId);
+            } else {
+              updateTask(taskId, { error: `状态查询失败，正在重试（${errors}/5）` });
+            }
+            return;
           }
 
           // ── 更新 UI 进度 ──
@@ -125,7 +145,10 @@ export function useVideoGen() {
           attempts++;
           if (attempts >= MAX_POLL_ATTEMPTS) {
             stopPolling(taskId);
-            updateTask(taskId, { error: '轮询超时（10分钟），请手动刷新查看结果' });
+            updateTask(taskId, {
+              status: 'failed',
+              error: '轮询超时（10分钟），远端任务可能仍在运行',
+            });
           }
         } catch (e: unknown) {
           const errMsg = e instanceof Error ? e.message : '未知错误';
@@ -155,24 +178,57 @@ export function useVideoGen() {
       if (!relay) throw new Error('请先在左侧设置中配置 API 中转站');
 
       setIsGenerating(true);
+      const controller = new AbortController();
+      submitAbortRef.current = controller;
       try {
         const ctx = toRelayContext(relay);
         const adapter = getAdapterForModel(ctx, params.model);
-        const result = await adapter.generateVideo(ctx, params);
-        addTask(result.id, params.prompt, params.mode);
+        const result = await adapter.generateVideo(ctx, params, controller.signal);
+        addTask(result.id, params.prompt, params.mode, params.model);
         pollTask(result.id, ctx, params.model);
         return result.id;
       } catch (e: unknown) {
         setIsGenerating(false);
+        if (e instanceof DOMException && e.name === 'AbortError') return null;
         throw e;
+      } finally {
+        if (submitAbortRef.current === controller) submitAbortRef.current = null;
       }
     },
     [getActiveRelay, setIsGenerating, addTask, pollTask],
   );
 
   const cancelPolling = useCallback(() => {
+    submitAbortRef.current?.abort();
+    submitAbortRef.current = null;
+    const taskIds = [...pollControllersRef.current.keys()];
     stopPolling();
-  }, [stopPolling]);
+    for (const taskId of taskIds) {
+      updateTask(taskId, {
+        status: 'canceled',
+        error: '已停止本地追踪；远端任务可能仍在运行',
+      });
+    }
+  }, [stopPolling, updateTask]);
+
+  useEffect(() => {
+    if (restoredPollingRef.current) return;
+    const relay = getActiveRelay();
+    if (!relay) return;
+    restoredPollingRef.current = true;
+    const resumable = tasks.filter(
+      (task) => ['queued', 'in_progress'].includes(String(task.status)) &&
+        Date.now() - task.createdAt < 24 * 60 * 60 * 1000,
+    );
+    if (resumable.length === 0) return;
+    const ctx = toRelayContext(relay);
+    setIsGenerating(true);
+    for (const task of resumable) {
+      const model = task.model || genSettings.videoModel;
+      if (model) pollTask(task.taskId, ctx, model);
+      else updateTask(task.taskId, { status: 'failed', error: '缺少原任务模型，无法恢复追踪' });
+    }
+  }, [genSettings.videoModel, getActiveRelay, pollTask, setIsGenerating, tasks, updateTask]);
 
   return { generateVideo, cancelPolling };
 }

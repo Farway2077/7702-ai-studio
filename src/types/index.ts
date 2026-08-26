@@ -48,8 +48,8 @@ export type AiImageGenStatus = 'idle' | 'generating' | 'done' | 'error';
 export interface CanvasAIGenParams {
   model: string;
   size: ImageSize;
-  quality: 'standard' | 'hd';
-  style: 'vivid' | 'natural';
+  quality: ImageQuality;
+  style: ImageStyle;
   n: number;
 }
 
@@ -166,32 +166,15 @@ export interface ImageGenParams {
   model: string;
   n: number;
   size: ImageSize;
-  quality?: 'standard' | 'hd';
-  style?: 'vivid' | 'natural';
+  quality?: ImageQuality;
+  style?: ImageStyle;
   response_format?: 'url' | 'b64_json';
   referenceImage?: string;
 }
 
-export type ImageSize =
-  | '512x512'
-  | '768x768'
-  | '1024x1024'
-  | '1440x1440'
-  | '2048x2048'
-  | '1280x720'
-  | '1920x1080'
-  | '2560x1440'
-  | '1024x576'
-  | '1792x1024'
-  | '1600x900'
-  | '720x1280'
-  | '1080x1920'
-  | '1440x2560'
-  | '576x1024'
-  | '1024x1792'
-  | '900x1600'
-  | '1280x960'
-  | '960x1280';
+export type ImageSize = `${number}x${number}` | 'auto';
+export type ImageQuality = 'auto' | 'low' | 'medium' | 'high' | 'standard' | 'hd';
+export type ImageStyle = 'vivid' | 'natural';
 
 export interface ImageGenResponse {
   data: { url?: string; b64_json?: string; revised_prompt?: string }[];
@@ -200,10 +183,14 @@ export interface ImageGenResponse {
 // ============ 生成设置 ============
 export interface GenerationSettings {
   relayId: string;
-  model: string;
+  chatModel: string;
+  imageModel: string;
+  videoModel: string;
   resolution: ImageSize;
   aspectRatio: string;
   imageCount: number;
+  imageQuality: ImageQuality;
+  imageStyle: ImageStyle;
 }
 
 // ============ 视频生成参数 ============
@@ -275,10 +262,12 @@ export interface ApiAdapter {
   generateImage(
     ctx: RelayContext,
     params: ImageGenParams,
+    signal?: AbortSignal,
   ): Promise<GeneratedImage[]>;
   generateVideo(
     ctx: RelayContext,
     params: VideoGenParams,
+    signal?: AbortSignal,
   ): Promise<VideoTaskResponse>;
   getVideoResult(
     ctx: RelayContext,

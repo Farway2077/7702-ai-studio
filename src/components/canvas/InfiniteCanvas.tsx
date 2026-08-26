@@ -4,7 +4,8 @@ import { useSettingsStore } from '../../store/settingsStore';
 import { getEnabledModels } from '../../store/settingsStore';
 import CanvasNode from './CanvasNode';
 import CanvasToolbar from './CanvasToolbar';
-import type { CanvasNode as CanvasNodeType, CanvasView } from '../../types';
+import type { CanvasNode as CanvasNodeType, CanvasView, RelayConfig, GenerationSettings, CanvasAIGenParams } from '../../types';
+import { getImageModels, normalizeImageSelection } from '../../config/imageGeneration';
 
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 3;
@@ -18,6 +19,32 @@ function genId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 }
 
+function createDefaultImageParams(
+  relay: RelayConfig | undefined,
+  settings: GenerationSettings,
+): CanvasAIGenParams {
+  const models = getImageModels(getEnabledModels(relay), relay?.providerType);
+  const model = models.find((item) => item.id === settings.imageModel)?.id ?? models[0]?.id ?? '';
+  const normalized = normalizeImageSelection(
+    {
+      resolution: settings.resolution,
+      aspectRatio: settings.aspectRatio,
+      imageCount: settings.imageCount,
+      imageQuality: settings.imageQuality,
+      imageStyle: settings.imageStyle,
+    },
+    model,
+    relay?.providerType,
+  );
+  return {
+    model,
+    size: normalized.resolution,
+    quality: normalized.imageQuality,
+    style: normalized.imageStyle,
+    n: normalized.imageCount,
+  };
+}
+
 interface ConnectionDragState {
   fromNodeId: string;
   startX: number;
@@ -28,7 +55,7 @@ interface ConnectionDragState {
 
 export default function InfiniteCanvas({ canvasId }: InfiniteCanvasProps) {
   const { canvases, updateNode, updateView, addNode, addConnection } = useCanvasStore();
-  const { getActiveRelay } = useSettingsStore();
+  const { getActiveRelay, genSettings } = useSettingsStore();
   const canvas = canvases.find((c) => c.id === canvasId);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -263,19 +290,14 @@ export default function InfiniteCanvas({ canvasId }: InfiniteCanvasProps) {
       };
       if (type === 'ai-image') {
         const relay = getActiveRelay();
-        const enabledModels = getEnabledModels(relay);
-        const defaultModel =
-          enabledModels.find((m) => m.supportsImageGen)?.id ||
-          enabledModels[0]?.id ||
-          '';
-        node.genParams = { model: defaultModel, size: '1024x1024', quality: 'standard', style: 'vivid', n: 1 };
+        node.genParams = createDefaultImageParams(relay, genSettings);
         node.genStatus = 'idle';
         node.connections = [];
         node.relayId = relay?.id;
       }
       addNode(canvasId, node);
     },
-    [canvasId, viewX, viewY, viewScale, addNode, getActiveRelay],
+    [canvasId, viewX, viewY, viewScale, addNode, getActiveRelay, genSettings],
   );
 
   const createNodeAt = useCallback(
@@ -314,12 +336,7 @@ export default function InfiniteCanvas({ canvasId }: InfiniteCanvasProps) {
       };
       if (type === 'ai-image') {
         const relay = getActiveRelay();
-        const enabledModels = getEnabledModels(relay);
-        const defaultModel =
-          enabledModels.find((m) => m.supportsImageGen)?.id ||
-          enabledModels[0]?.id ||
-          '';
-        node.genParams = { model: defaultModel, size: '1024x1024', quality: 'standard', style: 'vivid', n: 1 };
+        node.genParams = createDefaultImageParams(relay, genSettings);
         node.genStatus = 'idle';
         node.connections = [];
         node.relayId = relay?.id;
@@ -340,7 +357,7 @@ export default function InfiniteCanvas({ canvasId }: InfiniteCanvasProps) {
       }
       addNode(canvasId, node);
     },
-    [canvasId, addNode, updateNode, getActiveRelay],
+    [canvasId, addNode, updateNode, getActiveRelay, genSettings],
   );
 
   const handleQuickMenuPick = useCallback(

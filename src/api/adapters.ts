@@ -17,11 +17,18 @@ import type {
   ApiAdapter,
   ApiProviderType,
   GeneratedImage,
+  ImageQuality,
   ImageSize,
+  ImageStyle,
   ModelInfo,
   RelayContext,
   VideoTaskResponse,
 } from '../types';
+import {
+  getGeminiImageConfig,
+  getImageModelCapabilities,
+  inferImageModelFamily,
+} from '../config/imageGeneration';
 import {
   PER_MODEL_PROTOCOL_OPTIONS,
   FIXED_PROTOCOL_PROVIDER_IDS,
@@ -127,6 +134,7 @@ interface PollOptions {
   interval?: number;
   initialDelay?: number;
   isApimart?: boolean;
+  signal?: AbortSignal;
 }
 
 /** 轮询异步图片任务直到完成/失败/超时 */
@@ -178,7 +186,7 @@ async function waitForImageTask(
 
   while (Date.now() < deadline) {
     if (initialDelay > 0) {
-      await sleep(Math.min(initialDelay, (deadline - Date.now()) / 1000));
+      await sleep(Math.min(initialDelay, (deadline - Date.now()) / 1000), opts.signal);
       initialDelay = 0;
       if (Date.now() >= deadline) break;
     }
@@ -192,6 +200,7 @@ async function waitForImageTask(
         try {
           const res = await fetch(taskUrl, {
             headers: proxyHeaders(ctx.baseUrl, { Authorization: `Bearer ${ctx.apiKey}` }),
+            signal: opts.signal,
           });
           if (!res.ok) {
             // 404 时尝试备用路径，其他错误直接抛出
@@ -206,11 +215,12 @@ async function waitForImageTask(
           success = true;
           break;
         } catch (e) {
+          if (opts.signal?.aborted) throw abortError(opts.signal);
           const errMsg = e instanceof Error ? e.message : String(e);
           // 如果是网络错误（Failed to fetch），且还没用完重试次数
           if (retries < maxRetries && (errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('Failed'))) {
             retries++;
-            await sleep(Math.min(2 ** retries, 10)); // 指数退避：1s, 2s, 4s
+            await sleep(Math.min(2 ** retries, 10), opts.signal); // 指数退避：1s, 2s, 4s
             continue;
           }
           // 最后一个 URL 且重试用完，抛出错误
@@ -239,14 +249,30 @@ async function waitForImageTask(
       const reason = taskData.fail_reason || taskData.message || errorObj.message || lastPayload.message || '生图任务失败';
       throw new Error(`生图任务失败：${reason}`);
     }
-    await sleep(Math.min(interval, (deadline - Date.now()) / 1000));
+    await sleep(Math.min(interval, (deadline - Date.now()) / 1000), opts.signal);
   }
   const statusInfo = String(lastPayload?.status || lastPayload?.task_status || '未知');
   throw new Error(`生图任务超时（已等待 ${timeout} 秒），task_id=${taskId}，最后状态：${statusInfo}`);
 }
 
-function sleep(seconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, seconds) * 1000));
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', handleAbort);
+      resolve();
+    }, Math.max(0, seconds) * 1000);
+    const handleAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal?.addEventListener('abort', handleAbort, { once: true });
+  });
 }
 
 /** 从单个对象中提取图片 URL（支持 b64_json / url / image_url 等字段） */
@@ -369,7 +395,7 @@ const openaiAdapter: ApiAdapter = {
     }
   },
 
-  async generateImage(ctx, params) {
+  async generateImage(ctx, params, signal) {
     if (params.referenceImage) {
       return generateImageWithReference(ctx, {
         model: params.model,
@@ -377,20 +403,26 @@ const openaiAdapter: ApiAdapter = {
         referenceImage: params.referenceImage,
         n: params.n,
         size: params.size,
+        quality: params.quality,
+        style: params.style,
         response_format: params.response_format,
-      });
+      }, signal);
     }
 
     const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/v1/images/generations');
+    const family = inferImageModelFamily(params.model);
+    const capabilities = getImageModelCapabilities(params.model, ctx.protocol);
     const body: Record<string, unknown> = {
       model: params.model,
       prompt: params.prompt,
       n: params.n,
       size: params.size,
-      response_format: params.response_format || 'b64_json',
     };
+    if (family !== 'gpt-image') {
+      body.response_format = params.response_format || 'b64_json';
+    }
     if (params.quality) body.quality = params.quality;
-    if (params.style) body.style = params.style;
+    if (params.style && capabilities.supportsStyle) body.style = params.style;
 
     const res = await fetch(genUrl, {
       method: 'POST',
@@ -399,6 +431,7 @@ const openaiAdapter: ApiAdapter = {
         Authorization: `Bearer ${ctx.apiKey}`,
       }),
       body: JSON.stringify(body),
+      signal,
     });
 
     if (!res.ok) {
@@ -418,6 +451,7 @@ const openaiAdapter: ApiAdapter = {
         isApimart,
         interval: isApimart ? 5 : 2,
         initialDelay: isApimart ? 10 : 0,
+        signal,
       });
       const polledImages = extractImageFromResponse(taskResult);
       if (polledImages && polledImages.length > 0) return polledImages;
@@ -437,7 +471,7 @@ const openaiAdapter: ApiAdapter = {
     return (json.data || []).map((m: { id: string }) => ({ id: m.id, name: m.id }));
   },
 
-  async generateVideo(ctx, params) {
+  async generateVideo(ctx, params, signal) {
     const url = buildUrl(ctx.baseUrl, '/v1/videos');
     const body: Record<string, unknown> = {
       model: params.model,
@@ -467,6 +501,7 @@ const openaiAdapter: ApiAdapter = {
         Authorization: `Bearer ${ctx.apiKey}`,
       }),
       body: JSON.stringify(body),
+      signal,
     });
 
     if (!res.ok) {
@@ -583,7 +618,7 @@ const geminiAdapter: ApiAdapter = {
     }
   },
 
-  async generateImage(ctx, params) {
+  async generateImage(ctx, params, signal) {
     const modelName = params.model.startsWith('models/') ? params.model.slice(7) : params.model;
     const endpoint = providerEndpointUrl(ctx, 'imageGenerationEndpoint', `/v1beta/models/${encodeURIComponent(modelName)}:generateContent`);
 
@@ -595,15 +630,20 @@ const geminiAdapter: ApiAdapter = {
         const mimeType = header.replace('data:', '') || 'image/png';
         parts.push({ inlineData: { mimeType, data: encoded } });
       } else if (ref.startsWith('http')) {
-        const inlineData = await fetchUrlAsInlineData(ref);
+        const inlineData = await fetchUrlAsInlineData(ref, signal);
         parts.push({ inlineData });
       }
     }
 
+    const imageConfig = getGeminiImageConfig(params.size);
     const body = {
       contents: [{ role: 'user', parts }],
       generationConfig: {
         responseModalities: ['TEXT', 'IMAGE'],
+        imageConfig: {
+          aspectRatio: imageConfig.aspectRatio,
+          imageSize: imageConfig.imageSize,
+        },
       },
     };
 
@@ -614,6 +654,7 @@ const geminiAdapter: ApiAdapter = {
         Authorization: `Bearer ${ctx.apiKey}`,
       }),
       body: JSON.stringify(body),
+      signal,
     });
 
     if (!res.ok) {
@@ -642,8 +683,8 @@ const geminiAdapter: ApiAdapter = {
     }
   },
 
-  async generateVideo(ctx, params) {
-    return openaiAdapter.generateVideo(ctx, params);
+  async generateVideo(ctx, params, signal) {
+    return openaiAdapter.generateVideo(ctx, params, signal);
   },
   async getVideoResult(ctx, taskId) {
     return openaiAdapter.getVideoResult(ctx, taskId);
@@ -654,8 +695,8 @@ const geminiAdapter: ApiAdapter = {
 };
 
 /** 将 http(s) URL 的图片下载并转为 Gemini inlineData（base64） */
-async function fetchUrlAsInlineData(url: string): Promise<{ mimeType: string; data: string }> {
-  const res = await fetch(url);
+async function fetchUrlAsInlineData(url: string, signal?: AbortSignal): Promise<{ mimeType: string; data: string }> {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`下载参考图失败 (${res.status})`);
   const blob = await res.blob();
   const mimeType = blob.type || 'image/png';
@@ -707,15 +748,18 @@ const apimartAdapter: ApiAdapter = {
     yield* openaiAdapter.chatStream(ctx, model, messages, signal);
   },
 
-  async generateImage(ctx, params) {
+  async generateImage(ctx, params, signal) {
     const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/v1/images/generations');
+    const family = inferImageModelFamily(params.model);
     const body: Record<string, unknown> = {
       model: params.model,
       prompt: params.prompt,
       n: params.n,
       size: params.size,
-      response_format: params.response_format || 'b64_json',
     };
+    if (family !== 'gpt-image') {
+      body.response_format = params.response_format || 'b64_json';
+    }
     if (params.quality) body.quality = params.quality;
     if (params.referenceImage) {
       body.image_urls = [params.referenceImage];
@@ -728,6 +772,7 @@ const apimartAdapter: ApiAdapter = {
         Authorization: `Bearer ${ctx.apiKey}`,
       }),
       body: JSON.stringify(body),
+      signal,
     });
 
     if (!res.ok) {
@@ -746,6 +791,7 @@ const apimartAdapter: ApiAdapter = {
         isApimart: true,
         interval: 5,
         initialDelay: 10,
+        signal,
       });
       const polledImages = extractImageFromResponse(taskResult);
       if (polledImages && polledImages.length > 0) return polledImages;
@@ -758,8 +804,8 @@ const apimartAdapter: ApiAdapter = {
   async listModels(ctx) {
     return openaiAdapter.listModels(ctx);
   },
-  async generateVideo(ctx, params) {
-    return openaiAdapter.generateVideo(ctx, params);
+  async generateVideo(ctx, params, signal) {
+    return openaiAdapter.generateVideo(ctx, params, signal);
   },
   async getVideoResult(ctx, taskId) {
     return openaiAdapter.getVideoResult(ctx, taskId);
@@ -777,7 +823,7 @@ const volcengineAdapter: ApiAdapter = {
     yield* openaiAdapter.chatStream(ctx, model, messages, signal);
   },
 
-  async generateImage(ctx, params) {
+  async generateImage(ctx, params, signal) {
     if (params.referenceImage) {
       return generateImageWithReference(ctx, {
         model: params.model,
@@ -785,8 +831,10 @@ const volcengineAdapter: ApiAdapter = {
         referenceImage: params.referenceImage,
         n: params.n,
         size: params.size,
+        quality: params.quality,
+        style: params.style,
         response_format: params.response_format,
-      });
+      }, signal);
     }
     // 火山方舟图片生成走 /api/v3/images/generations
     const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/api/v3/images/generations');
@@ -804,6 +852,7 @@ const volcengineAdapter: ApiAdapter = {
         Authorization: `Bearer ${ctx.apiKey}`,
       }),
       body: JSON.stringify(body),
+      signal,
     });
 
     if (!res.ok) {
@@ -818,7 +867,7 @@ const volcengineAdapter: ApiAdapter = {
     // 异步协议：轮询任务
     const taskId = extractTaskId(raw);
     if (taskId) {
-      const taskResult = await waitForImageTask(ctx, taskId, { isApimart: false });
+      const taskResult = await waitForImageTask(ctx, taskId, { isApimart: false, signal });
       const polledImages = extractImageFromResponse(taskResult);
       if (polledImages && polledImages.length > 0) return polledImages;
       throw new Error('异步生图任务完成但未返回图片数据');
@@ -827,8 +876,8 @@ const volcengineAdapter: ApiAdapter = {
     throw new Error('火山方舟图片生成接口未返回图片数据');
   },
 
-  async generateVideo(ctx, params) {
-    return openaiAdapter.generateVideo(ctx, params);
+  async generateVideo(ctx, params, signal) {
+    return openaiAdapter.generateVideo(ctx, params, signal);
   },
   async getVideoResult(ctx, taskId) {
     return openaiAdapter.getVideoResult(ctx, taskId);
@@ -876,12 +925,12 @@ function getPresetModels(provider: ApiProviderType): ModelInfo[] {
 // ==================== 图生图 ====================
 
 /** 将 data URL 或 http(s) URL 转为 Blob；URL 形式会先 fetch 下载 */
-async function toBlob(imageSource: string): Promise<{ blob: Blob; filename: string }> {
+async function toBlob(imageSource: string, signal?: AbortSignal): Promise<{ blob: Blob; filename: string }> {
   if (imageSource.startsWith('data:')) {
     return base64ToBlob(imageSource);
   }
   if (/^https?:\/\//i.test(imageSource)) {
-    const res = await fetch(imageSource);
+    const res = await fetch(imageSource, { signal });
     if (!res.ok) throw new Error(`下载参考图失败 (${res.status})`);
     const blob = await res.blob();
     const mime = blob.type || 'image/png';
@@ -912,9 +961,12 @@ async function generateImageWithReference(
     prompt: string;
     referenceImage: string;
     n?: number;
-    size?: string;
+    size?: ImageSize;
+    quality?: ImageQuality;
+    style?: ImageStyle;
     response_format?: string;
   },
+  signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
   const proto = effectiveProtocol(ctx, params.model);
   if (proto === 'gemini') {
@@ -923,16 +975,19 @@ async function generateImageWithReference(
       prompt: params.prompt,
       n: params.n || 1,
       size: (params.size || '1024x1024') as ImageSize,
+      quality: params.quality,
+      style: params.style,
       referenceImage: params.referenceImage,
-    });
+    }, signal);
   }
   const editsError: Error[] = [];
   try {
-    return await generateImageViaEdits(ctx, params);
+    return await generateImageViaEdits(ctx, params, signal);
   } catch (e) {
+    if (signal?.aborted) throw abortError(signal);
     editsError.push(e instanceof Error ? e : new Error(String(e)));
     try {
-      return await generateImageViaChat(ctx, params);
+      return await generateImageViaChat(ctx, params, signal);
     } catch (e2) {
       const chatErr = e2 instanceof Error ? e2 : new Error(String(e2));
       throw new Error(
@@ -950,12 +1005,15 @@ async function generateImageViaEdits(
     prompt: string;
     referenceImage: string;
     n?: number;
-    size?: string;
+    size?: ImageSize;
+    quality?: ImageQuality;
+    style?: ImageStyle;
     response_format?: string;
   },
+  signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
   const url = providerEndpointUrl(ctx, 'imageEditEndpoint', '/v1/images/edits');
-  const { blob, filename } = await toBlob(params.referenceImage);
+  const { blob, filename } = await toBlob(params.referenceImage, signal);
 
   const formData = new FormData();
   formData.append('image', blob, filename);
@@ -963,7 +1021,13 @@ async function generateImageViaEdits(
   formData.append('model', params.model);
   if (params.n) formData.append('n', String(params.n));
   if (params.size) formData.append('size', params.size);
-  formData.append('response_format', params.response_format || 'b64_json');
+  if (params.quality) formData.append('quality', params.quality);
+  if (params.style && getImageModelCapabilities(params.model, ctx.protocol).supportsStyle) {
+    formData.append('style', params.style);
+  }
+  if (inferImageModelFamily(params.model) !== 'gpt-image') {
+    formData.append('response_format', params.response_format || 'b64_json');
+  }
 
   const res = await fetch(url, {
     method: 'POST',
@@ -971,6 +1035,7 @@ async function generateImageViaEdits(
       Authorization: `Bearer ${ctx.apiKey}`,
     }),
     body: formData,
+    signal,
   });
 
   if (!res.ok) {
@@ -985,7 +1050,7 @@ async function generateImageViaEdits(
   // 异步协议
   const taskId = extractTaskId(raw);
   if (taskId) {
-    const taskResult = await waitForImageTask(ctx, taskId);
+    const taskResult = await waitForImageTask(ctx, taskId, { signal });
     const polledImages = extractImageFromResponse(taskResult);
     if (polledImages && polledImages.length > 0) return polledImages;
   }
@@ -996,6 +1061,7 @@ async function generateImageViaEdits(
 async function generateImageViaChat(
   ctx: RelayContext,
   params: { model: string; prompt: string; referenceImage: string },
+  signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
   const url = buildUrl(ctx.baseUrl, '/v1/chat/completions');
   const messages = [
@@ -1015,6 +1081,7 @@ async function generateImageViaChat(
       Authorization: `Bearer ${ctx.apiKey}`,
     }),
     body: JSON.stringify({ model: params.model, messages }),
+    signal,
   });
 
   if (!res.ok) {

@@ -3,6 +3,8 @@ import type {
   RelayConfig,
   GenerationSettings,
   ImageSize,
+  ImageQuality,
+  ImageStyle,
   ModelInfo,
   ApiProviderType,
 } from '../types';
@@ -82,26 +84,63 @@ function saveRelays(relays: RelayConfig[]) {
   }
 }
 
+const DEFAULT_GEN_SETTINGS: GenerationSettings = {
+  relayId: '',
+  chatModel: '',
+  imageModel: '',
+  videoModel: '',
+  resolution: '1024x1024',
+  aspectRatio: '1:1',
+  imageCount: 1,
+  imageQuality: 'auto',
+  imageStyle: 'vivid',
+};
+
+function isImageSize(value: unknown): value is ImageSize {
+  return value === 'auto' || (
+    typeof value === 'string' && /^\d{2,5}x\d{2,5}$/.test(value)
+  );
+}
+
+const IMAGE_QUALITIES = new Set<ImageQuality>([
+  'auto', 'low', 'medium', 'high', 'standard', 'hd',
+]);
+
+export function migrateGenerationSettings(raw: unknown): GenerationSettings {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_GEN_SETTINGS };
+  const stored = raw as Record<string, unknown>;
+  const legacyModel = typeof stored.model === 'string' ? stored.model : '';
+  const imageCount = Number(stored.imageCount);
+  const quality = stored.imageQuality as ImageQuality;
+  const style = stored.imageStyle as ImageStyle;
+
+  return {
+    relayId: typeof stored.relayId === 'string' ? stored.relayId : '',
+    chatModel: typeof stored.chatModel === 'string' ? stored.chatModel : legacyModel,
+    imageModel: typeof stored.imageModel === 'string' ? stored.imageModel : legacyModel,
+    videoModel: typeof stored.videoModel === 'string' ? stored.videoModel : '',
+    resolution: isImageSize(stored.resolution)
+      ? stored.resolution
+      : DEFAULT_GEN_SETTINGS.resolution,
+    aspectRatio: typeof stored.aspectRatio === 'string' && stored.aspectRatio
+      ? stored.aspectRatio
+      : DEFAULT_GEN_SETTINGS.aspectRatio,
+    imageCount: Number.isFinite(imageCount)
+      ? Math.min(4, Math.max(1, Math.round(imageCount)))
+      : DEFAULT_GEN_SETTINGS.imageCount,
+    imageQuality: IMAGE_QUALITIES.has(quality)
+      ? quality
+      : DEFAULT_GEN_SETTINGS.imageQuality,
+    imageStyle: style === 'natural' ? 'natural' : 'vivid',
+  };
+}
+
 function loadGenSettings(): GenerationSettings {
   try {
     const raw = localStorage.getItem('ai-chat-gen-settings');
-    return raw
-      ? JSON.parse(raw)
-      : {
-          relayId: '',
-          model: '',
-          resolution: '1024x1024' as ImageSize,
-          aspectRatio: '1:1',
-          imageCount: 1,
-        };
+    return raw ? migrateGenerationSettings(JSON.parse(raw)) : { ...DEFAULT_GEN_SETTINGS };
   } catch {
-    return {
-      relayId: '',
-      model: '',
-      resolution: '1024x1024',
-      aspectRatio: '1:1',
-      imageCount: 1,
-    };
+    return { ...DEFAULT_GEN_SETTINGS };
   }
 }
 

@@ -9,6 +9,8 @@ import type {
   RelayConfig,
   ImageGenParams,
   ImageSize,
+  ImageQuality,
+  ImageStyle,
   GeneratedImage,
   VideoGenParams,
   VideoTaskResponse,
@@ -67,7 +69,7 @@ export async function responseErrorMessage(response: Response, fallback = '请�
 
 // ==================== 任务状态管理（前端模拟后端任务）====================
 
-export type TaskStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+export type TaskStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'canceled';
 
 export interface CanvasImageTask {
   task_id: string;
@@ -80,8 +82,28 @@ export interface CanvasImageTask {
 const taskStore = new Map<string, CanvasImageTask>();
 const activePolls = new Set<string>();
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', handleAbort);
+      resolve();
+    }, ms);
+    const handleAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal?.addEventListener('abort', handleAbort, { once: true });
+  });
 }
 
 function genTaskId(): string {
@@ -106,8 +128,8 @@ export interface ImageTaskPayload {
   model: string;
   size: ImageSize;
   n?: number;
-  quality?: 'standard' | 'hd';
-  style?: 'vivid' | 'natural';
+  quality?: ImageQuality;
+  style?: ImageStyle;
   response_format?: 'url' | 'b64_json';
   referenceImage?: string;
 }
@@ -119,6 +141,7 @@ export interface ImageTaskPayload {
 export async function createCanvasImageTask(
   payload: ImageTaskPayload,
   relay: RelayConfig,
+  signal?: AbortSignal,
 ): Promise<CanvasImageTask> {
   pruneTasks();
   const taskId = genTaskId();
@@ -145,13 +168,15 @@ export async function createCanvasImageTask(
         style: payload.style,
         response_format: payload.response_format || 'b64_json',
         referenceImage: payload.referenceImage,
-      });
+      }, signal);
 
       task.status = 'succeeded';
       task.result = { images };
     } catch (e) {
-      task.status = 'failed';
-      task.error = e instanceof Error ? e.message : '图片生成失败';
+      task.status = isAbortError(e) || signal?.aborted ? 'canceled' : 'failed';
+      task.error = task.status === 'canceled'
+        ? '已停止生成'
+        : e instanceof Error ? e.message : '图片生成失败';
     }
   })();
 
@@ -163,14 +188,16 @@ export async function createCanvasImageTask(
  */
 export async function waitCanvasImageTaskResult(
   taskId: string,
+  signal?: AbortSignal,
 ): Promise<{ images: GeneratedImage[] }> {
   const task = taskStore.get(taskId);
   if (!task) throw new Error('任务不存在');
 
   while (task.status === 'pending' || task.status === 'running') {
-    await sleep(1800);
+    await sleep(1800, signal);
   }
 
+  if (task.status === 'canceled') throw abortError(signal);
   if (task.status === 'failed') {
     throw new Error(task.error || '图片生成失败');
   }
@@ -249,26 +276,32 @@ export interface RunGeneratorResult {
 export async function runGenerator(
   payload: ImageTaskPayload,
   relay: RelayConfig,
-  opts?: { count?: number; onProgress?: (status: TaskStatus) => void },
+  opts?: { count?: number; onProgress?: (status: TaskStatus) => void; signal?: AbortSignal },
 ): Promise<RunGeneratorResult> {
   const count = Math.max(1, Math.min(8, opts?.count ?? payload.n ?? 1));
   const startedAt = Date.now();
 
   try {
     // 单次请求生成 count 张图（合并到 n 参数），避免 N×N 翻倍
+    opts?.onProgress?.('pending');
     const task = await createCanvasImageTask(
       { ...payload, n: count },
       relay,
+      opts?.signal,
     );
-    const result = await waitCanvasImageTaskResult(task.task_id);
+    opts?.onProgress?.('running');
+    const result = await waitCanvasImageTaskResult(task.task_id, opts?.signal);
 
     if (!result.images.length) throw new Error('未生成任何图片');
 
+    opts?.onProgress?.('succeeded');
     return {
       images: result.images,
       runMs: Date.now() - startedAt,
     };
   } catch (err) {
+    if (isAbortError(err) || opts?.signal?.aborted) throw abortError(opts?.signal);
+    opts?.onProgress?.('failed');
     return {
       images: [],
       runMs: Date.now() - startedAt,

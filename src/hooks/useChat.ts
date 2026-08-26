@@ -81,7 +81,7 @@ export function useChat() {
 
       try {
         const ctx = toRelayContext(relay);
-        const adapter = getAdapterForModel(ctx, genSettings.model);
+        const adapter = getAdapterForModel(ctx, genSettings.chatModel);
 
         // 获取当前对话的全部历史（排除当前占位消息和已失败的消息）
         const conv = useChatStore.getState().conversations.find(
@@ -98,7 +98,7 @@ export function useChat() {
         let fullText = '';
         for await (const chunk of adapter.chatStream(
           ctx,
-          genSettings.model,
+          genSettings.chatModel,
           history,
           controller.signal,
         )) {
@@ -128,8 +128,10 @@ export function useChat() {
           error: errMsg,
         });
       } finally {
-        abortRef.current = null;
-        setIsGenerating(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setIsGenerating(false);
+        }
       }
     },
     [
@@ -190,19 +192,25 @@ export function useChat() {
       addMessage(convId, assistantMsg);
       setIsGenerating(true);
 
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       try {
         const ctx = toRelayContext(relay);
-        const adapter = getAdapterForModel(ctx, genSettings.model);
+        const adapter = getAdapterForModel(ctx, genSettings.imageModel);
         const images: GeneratedImage[] = await adapter.generateImage(
           ctx,
           {
             prompt,
-            model: genSettings.model,
+            model: genSettings.imageModel,
             n: genSettings.imageCount,
             size: genSettings.resolution,
+            quality: genSettings.imageQuality,
+            style: genSettings.imageStyle,
             response_format: 'b64_json',
             referenceImage,
           },
+          controller.signal,
         );
 
         const summary = images.length > 0
@@ -215,6 +223,13 @@ export function useChat() {
           images,
         });
       } catch (e: unknown) {
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          updateMessage(convId, assistantId, {
+            content: '⏹️ 已停止图片生成',
+            isStreaming: false,
+          });
+          return;
+        }
         const errMsg = e instanceof Error ? e.message : '未知错误';
         updateMessage(convId, assistantId, {
           content: `❌ 图片生成失败：${errMsg}`,
@@ -222,7 +237,10 @@ export function useChat() {
           error: errMsg,
         });
       } finally {
-        setIsGenerating(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setIsGenerating(false);
+        }
       }
     },
     [

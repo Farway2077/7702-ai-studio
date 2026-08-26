@@ -19,7 +19,9 @@ export function useCanvasAI() {
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [isGeneratingImage, setIsGeneratingImage] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const imageAbortRef = useRef<AbortController | null>(null);
+  const imageTargetRef = useRef<{ canvasId: string; nodeId: string } | null>(null);
 
   const generateOnCanvas = useCallback(
     async (canvasId: string, prompt: string, targetX?: number, targetY?: number) => {
@@ -59,11 +61,11 @@ export function useCanvasAI() {
 
       // 创建 AbortController 用于取消
       const controller = new AbortController();
-      abortRef.current = controller;
+      chatAbortRef.current = controller;
 
       try {
         const ctx = { ...toRelayContext(relay) };
-        const adapter = getAdapterForModel(ctx, genSettings.model);
+        const adapter = getAdapterForModel(ctx, genSettings.chatModel);
         const messages = [
           {
             role: 'user' as const,
@@ -74,7 +76,7 @@ export function useCanvasAI() {
         let fullText = '';
         for await (const chunk of adapter.chatStream(
           ctx,
-          genSettings.model,
+          genSettings.chatModel,
           messages,
           controller.signal,
         )) {
@@ -103,16 +105,18 @@ export function useCanvasAI() {
           error: errMsg,
         });
       } finally {
-        abortRef.current = null;
-        setIsGenerating(false);
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+          setIsGenerating(false);
+        }
       }
     },
-    [getActiveRelay, genSettings.model, addNode, updateNode],
+    [getActiveRelay, genSettings.chatModel, addNode, updateNode],
   );
 
   const cancelGeneration = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
     setIsGenerating(false);
   }, []);
 
@@ -146,6 +150,10 @@ export function useCanvasAI() {
       });
       setIsGeneratingImage(true);
 
+      const controller = new AbortController();
+      imageAbortRef.current = controller;
+      imageTargetRef.current = { canvasId, nodeId };
+
       const node = useCanvasStore
         .getState()
         .canvases.find((c) => c.id === canvasId)
@@ -158,17 +166,18 @@ export function useCanvasAI() {
         const result = await runGenerator(
           {
             prompt: prompt.trim() || 'Edit the reference images.',
-            model: genParams?.model || genSettings.model,
+            model: genParams?.model || genSettings.imageModel,
             size: genParams?.size || genSettings.resolution,
             n: genParams?.n ?? 1,
-            quality: genParams?.quality,
-            style: genParams?.style,
+            quality: genParams?.quality || genSettings.imageQuality,
+            style: genParams?.style || genSettings.imageStyle,
             response_format: 'b64_json',
             referenceImage,
           },
           relay,
           {
             count: genParams?.n ?? 1,
+            signal: controller.signal,
           },
         );
 
@@ -192,13 +201,20 @@ export function useCanvasAI() {
           nodeId,
           canvasId,
           prompt: prompt.trim(),
-          model: genParams?.model || genSettings.model,
+          model: genParams?.model || genSettings.imageModel,
           status: 'ok',
           outputs: result.images,
           runMs: result.runMs,
           createdAt: Date.now(),
         });
       } catch (e: unknown) {
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          updateNode(canvasId, nodeId, {
+            genStatus: 'idle',
+            error: undefined,
+          });
+          return;
+        }
         const errMsg = e instanceof Error ? e.message : '图片生成失败';
         updateNode(canvasId, nodeId, {
           genStatus: 'error',
@@ -210,7 +226,7 @@ export function useCanvasAI() {
           nodeId,
           canvasId,
           prompt: prompt.trim(),
-          model: genParams?.model || genSettings.model,
+          model: genParams?.model || genSettings.imageModel,
           status: 'failed',
           outputs: [],
           runMs: nowMs() - startedAt,
@@ -218,17 +234,43 @@ export function useCanvasAI() {
           createdAt: Date.now(),
         });
       } finally {
-        setIsGeneratingImage(false);
+        if (imageAbortRef.current === controller) {
+          imageAbortRef.current = null;
+          imageTargetRef.current = null;
+          setIsGeneratingImage(false);
+        }
       }
     },
-    [getActiveRelay, genSettings.model, genSettings.resolution, updateNode],
+    [
+      getActiveRelay,
+      genSettings.imageModel,
+      genSettings.imageQuality,
+      genSettings.imageStyle,
+      genSettings.resolution,
+      updateNode,
+    ],
   );
+
+  const cancelImageGeneration = useCallback(() => {
+    imageAbortRef.current?.abort();
+    const target = imageTargetRef.current;
+    if (target) {
+      updateNode(target.canvasId, target.nodeId, {
+        genStatus: 'idle',
+        error: undefined,
+      });
+    }
+    imageAbortRef.current = null;
+    imageTargetRef.current = null;
+    setIsGeneratingImage(false);
+  }, [updateNode]);
 
   return {
     generateOnCanvas,
     cancelGeneration,
     isGenerating,
     generateImageOnCanvas,
+    cancelImageGeneration,
     isGeneratingImage,
   };
 }

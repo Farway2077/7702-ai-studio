@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import type { GeneratedVideo, VideoTaskResponse } from '../types';
 
-interface VideoTask {
+export interface VideoTask {
   taskId: string;
   prompt: string;
   mode: string;
+  model?: string;
   status: VideoTaskResponse['status'];
   progress: number;
   video?: GeneratedVideo;
@@ -17,7 +18,7 @@ interface VideoState {
   activeTaskId: string | null;
   isGenerating: boolean;
 
-  addTask: (taskId: string, prompt: string, mode: string) => void;
+  addTask: (taskId: string, prompt: string, mode: string, model: string) => void;
   updateTask: (taskId: string, updates: Partial<VideoTask>) => void;
   setActiveTask: (taskId: string | null) => void;
   setIsGenerating: (v: boolean) => void;
@@ -47,11 +48,12 @@ export const useVideoStore = create<VideoState>((set) => ({
   activeTaskId: null,
   isGenerating: false,
 
-  addTask: (taskId, prompt, mode) => {
+  addTask: (taskId, prompt, mode, model) => {
     const task: VideoTask = {
       taskId,
       prompt,
       mode,
+      model,
       status: 'queued',
       progress: 0,
       createdAt: Date.now(),
@@ -69,7 +71,11 @@ export const useVideoStore = create<VideoState>((set) => ({
         t.taskId === taskId ? { ...t, ...updates } : t,
       );
       saveTasks(newTasks);
-      return { tasks: newTasks };
+      const terminal = new Set(['completed', 'failed', 'canceled']);
+      const activeTaskId = s.activeTaskId === taskId && terminal.has(String(updates.status))
+        ? newTasks.find((task) => !terminal.has(String(task.status)))?.taskId ?? null
+        : s.activeTaskId;
+      return { tasks: newTasks, activeTaskId };
     });
   },
 
@@ -79,9 +85,14 @@ export const useVideoStore = create<VideoState>((set) => ({
 
   clearCompletedTasks: () => {
     set((s) => {
-      const newTasks = s.tasks.filter((t) => t.status !== 'completed');
+      const newTasks = s.tasks.filter((t) => !['completed', 'failed', 'canceled'].includes(String(t.status)));
       saveTasks(newTasks);
-      return { tasks: newTasks };
+      return {
+        tasks: newTasks,
+        activeTaskId: newTasks.some((task) => task.taskId === s.activeTaskId)
+          ? s.activeTaskId
+          : newTasks[0]?.taskId ?? null,
+      };
     });
   },
 
@@ -89,7 +100,12 @@ export const useVideoStore = create<VideoState>((set) => ({
     set((s) => {
       const newTasks = s.tasks.filter((t) => t.taskId !== taskId);
       saveTasks(newTasks);
-      return { tasks: newTasks };
+      return {
+        tasks: newTasks,
+        activeTaskId: s.activeTaskId === taskId
+          ? newTasks[0]?.taskId ?? null
+          : s.activeTaskId,
+      };
     });
   },
 }));

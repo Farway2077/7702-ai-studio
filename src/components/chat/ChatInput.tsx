@@ -3,29 +3,8 @@ import { useChat } from '../../hooks/useChat';
 import { useChatStore } from '../../store/chatStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { getEnabledModels } from '../../store/settingsStore';
-import type { ImageSize } from '../../types';
-
-const RESOLUTION_GROUPS: Record<string, { label: string; value: ImageSize }[]> = {
-  '1:1': [
-    { label: '512×512', value: '512x512' },
-    { label: '1024×1024', value: '1024x1024' },
-    { label: '2048×2048', value: '2048x2048' },
-  ],
-  '16:9': [
-    { label: '1280×720', value: '1280x720' },
-    { label: '1920×1080', value: '1920x1080' },
-    { label: '2560×1440', value: '2560x1440' },
-  ],
-  '9:16': [
-    { label: '720×1280', value: '720x1280' },
-    { label: '1080×1920', value: '1080x1920' },
-    { label: '1440×2560', value: '1440x2560' },
-  ],
-  '4:3': [{ label: '1280×960', value: '1280x960' }],
-  '3:4': [{ label: '960×1280', value: '960x1280' }],
-};
-
-const ASPECT_RATIOS = ['1:1', '16:9', '9:16', '4:3', '3:4'];
+import ImageGenerationSettings from '../image/ImageGenerationSettings';
+import { getChatModels, getImageModelCapabilities, getImageModels } from '../../config/imageGeneration';
 
 export default function ChatInput() {
   const [text, setText] = useState('');
@@ -43,6 +22,11 @@ export default function ChatInput() {
 
   const activeRelay = getActiveRelay();
   const availableModels = useMemo(() => getEnabledModels(activeRelay), [activeRelay]);
+  const chatModels = useMemo(() => getChatModels(availableModels), [availableModels]);
+  const imageModels = useMemo(
+    () => getImageModels(availableModels, activeRelay?.providerType),
+    [activeRelay?.providerType, availableModels],
+  );
 
   const refreshingModels = activeRelay ? fetchingModelRelayIds.has(activeRelay.id) : false;
 
@@ -52,13 +36,13 @@ export default function ChatInput() {
   }, [activeRelay, fetchModels]);
 
   useEffect(() => {
-    if (availableModels.length === 0) return;
-    const stillEnabled = availableModels.some((m) => m.id === genSettings.model);
-    if (!stillEnabled) {
-      const first = availableModels.find((m) => !m.supportsImageGen) || availableModels[0];
-      setGenSetting('model', first.id);
+    if (chatModels.length > 0 && !chatModels.some((model) => model.id === genSettings.chatModel)) {
+      setGenSetting('chatModel', chatModels[0].id);
     }
-  }, [availableModels, genSettings.model, setGenSetting]);
+    if (imageModels.length > 0 && !imageModels.some((model) => model.id === genSettings.imageModel)) {
+      setGenSetting('imageModel', imageModels[0].id);
+    }
+  }, [chatModels, genSettings.chatModel, genSettings.imageModel, imageModels, setGenSetting]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -82,6 +66,7 @@ export default function ChatInput() {
     sendMessage(text.trim(), referenceImage || undefined);
     setText('');
     setReferenceImage(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -111,6 +96,7 @@ export default function ChatInput() {
     generateImage(text.trim(), referenceImage || undefined);
     setText('');
     setReferenceImage(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleRefreshModels = () => {
@@ -118,7 +104,7 @@ export default function ChatInput() {
     fetchModels(activeRelay.id, true);
   };
 
-  const currentModelName = availableModels.find((m) => m.id === genSettings.model)?.name || genSettings.model || '未选择';
+  const currentModelName = chatModels.find((m) => m.id === genSettings.chatModel)?.name || genSettings.chatModel || '未选择';
 
   return (
     <div className="px-4 pb-4 pt-2 relative z-10">
@@ -163,14 +149,14 @@ export default function ChatInput() {
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
               </svg>
-              <span className="max-w-[120px] truncate">{currentModelName}</span>
+              <span className="max-w-[120px] truncate">对话 · {currentModelName}</span>
               <svg className={`w-3 h-3 transition-transform ${showQuickSettings ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
               </svg>
             </button>
 
             {showQuickSettings && (
-              <div className="absolute bottom-full left-0 mb-2 w-72 surface-elevated rounded-[var(--radius-md)] p-4 space-y-3 animate-scale-in z-20">
+              <div className="absolute bottom-full left-0 mb-2 w-80 max-h-[70vh] overflow-y-auto surface-elevated rounded-[var(--radius-md)] p-4 space-y-3 animate-scale-in z-20">
                 <div>
                   <label className="block text-[10px] font-semibold uppercase tracking-wider text-tertiary mb-1.5">中转站</label>
                   <select
@@ -185,15 +171,15 @@ export default function ChatInput() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-tertiary mb-1.5">模型</label>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-tertiary mb-1.5">对话模型</label>
                   <div className="flex gap-1.5">
                     <select
-                      value={genSettings.model}
-                      onChange={(e) => setGenSetting('model', e.target.value)}
+                      value={genSettings.chatModel}
+                      onChange={(e) => setGenSetting('chatModel', e.target.value)}
                       className="select flex-1 min-w-0 px-2.5 py-2 text-xs"
                     >
-                      {availableModels.length > 0
-                        ? availableModels.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)
+                      {chatModels.length > 0
+                        ? chatModels.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)
                         : <option value="">{refreshingModels ? '加载中…' : '暂无模型'}</option>}
                     </select>
                     <button
@@ -209,32 +195,30 @@ export default function ChatInput() {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-tertiary mb-1.5">比例 / 分辨率</label>
-                  <div className="flex gap-1 mb-2">
-                    {ASPECT_RATIOS.map((a) => (
-                      <button
-                        key={a}
-                        onClick={() => setGenSetting('aspectRatio', a)}
-                        className={`px-2 py-1 text-[10px] font-semibold rounded-[var(--radius-sm)] transition-colors ${
-                          genSettings.aspectRatio === a
-                            ? 'chip-active'
-                            : 'surface text-tertiary hover:text-secondary'
-                        }`}
-                      >
-                        {a}
-                      </button>
-                    ))}
-                  </div>
-                  <select
-                    value={genSettings.resolution}
-                    onChange={(e) => setGenSetting('resolution', e.target.value as ImageSize)}
-                    className="select px-2.5 py-2 text-xs"
-                  >
-                    {(RESOLUTION_GROUPS[genSettings.aspectRatio] || Object.values(RESOLUTION_GROUPS).flat()).map((r) => (
-                      <option key={r.value} value={r.value}>{r.label}</option>
-                    ))}
-                  </select>
+                <div className="pt-3 border-t border-[var(--border)]">
+                  <ImageGenerationSettings
+                    models={imageModels}
+                    protocol={activeRelay?.providerType ?? 'openai'}
+                    value={{
+                      model: genSettings.imageModel,
+                      size: genSettings.resolution,
+                      quality: genSettings.imageQuality,
+                      style: genSettings.imageStyle,
+                      n: genSettings.imageCount,
+                    }}
+                    onChange={(next) => {
+                      const aspectRatio = getImageModelCapabilities(
+                        next.model,
+                        activeRelay?.providerType,
+                      ).presets.find((preset) => preset.value === next.size)?.aspectRatio ?? '1:1';
+                      setGenSetting('imageModel', next.model);
+                      setGenSetting('resolution', next.size);
+                      setGenSetting('aspectRatio', aspectRatio);
+                      setGenSetting('imageQuality', next.quality);
+                      setGenSetting('imageStyle', next.style);
+                      setGenSetting('imageCount', next.n);
+                    }}
+                  />
                 </div>
               </div>
             )}

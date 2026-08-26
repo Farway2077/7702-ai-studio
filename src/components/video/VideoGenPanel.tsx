@@ -1,9 +1,10 @@
-import { useState, useRef, useEffect, type ReactNode } from 'react';
+import { useState, useRef, useEffect, useMemo, type ReactNode } from 'react';
 import { useVideoStore } from '../../store/videoStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { getEnabledModels } from '../../store/settingsStore';
 import { useVideoGen } from '../../hooks/useVideoGen';
 import type { VideoGenMode, ModelInfo } from '../../types';
+import { validateVideoGeneration } from '../../config/videoGeneration';
 
 const MODES: { label: string; value: VideoGenMode; icon: ReactNode; desc: string }[] = [
   { label: '文生视频', value: 'text2video', desc: '文字生成视频', icon: (
@@ -37,6 +38,7 @@ const SIZE_PRESETS = [
   { label: '720x1280', w: 720, h: 1280 },
   { label: '1024x1024', w: 1024, h: 1024 },
 ];
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
 export default function VideoGenPanel() {
   const [mode, setMode] = useState<VideoGenMode>('text2video');
@@ -50,7 +52,7 @@ export default function VideoGenPanel() {
   const [height, setHeight] = useState(768);
   const [seed, setSeed] = useState('');
   const [error, setError] = useState('');
-  const [selectedModel, setSelectedModel] = useState('');
+  const [notice, setNotice] = useState('');
   const [showModelDropdown, setShowModelDropdown] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -60,18 +62,26 @@ export default function VideoGenPanel() {
 
   const { tasks, isGenerating } = useVideoStore();
   const { generateVideo, cancelPolling } = useVideoGen();
-  const { getActiveRelay } = useSettingsStore();
+  const { getActiveRelay, genSettings, setGenSetting } = useSettingsStore();
 
   const activeRelay = getActiveRelay();
 
-  const videoModels: ModelInfo[] = (() => {
+  const videoModels: ModelInfo[] = useMemo(() => {
     if (!activeRelay) return [];
     const enabled = getEnabledModels(activeRelay);
     const capable = enabled.filter((m) => m.supportsVideoGen);
     return capable.length > 0 ? capable : enabled;
-  })();
+  }, [activeRelay]);
 
-  const videoModel = selectedModel || videoModels[0]?.id || '';
+  const videoModel = videoModels.some((model) => model.id === genSettings.videoModel)
+    ? genSettings.videoModel
+    : videoModels[0]?.id || '';
+
+  useEffect(() => {
+    if (videoModel && videoModel !== genSettings.videoModel) {
+      setGenSetting('videoModel', videoModel);
+    }
+  }, [genSettings.videoModel, setGenSetting, videoModel]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -87,20 +97,38 @@ export default function VideoGenPanel() {
     const files = e.target.files;
     if (!files) return;
     Array.from(files).forEach((file) => {
-      if (!file.type.startsWith('image/')) return;
+      if (!file.type.startsWith('image/')) {
+        setError('只能上传图片文件');
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setError(`图片 ${file.name} 超过 12 MB`);
+        return;
+      }
       const reader = new FileReader();
       reader.onload = () => {
-        if (isExtra) setExtraImages((prev) => [...prev, reader.result as string]);
+        if (isExtra) setExtraImages((prev) => [...prev, reader.result as string].slice(0, 8));
         else setImage(reader.result as string);
       };
       reader.readAsDataURL(file);
     });
+    e.target.value = '';
   };
 
+  const validationError = validateVideoGeneration({
+    mode,
+    prompt,
+    model: videoModel,
+    image: image || undefined,
+    extraImages,
+  });
+
   const handleGenerate = async () => {
-    if (!prompt.trim() || isGenerating) return;
+    if (isGenerating) return;
     if (!activeRelay) { setError('请先配置 API 中转站'); return; }
+    if (validationError) { setError(validationError); return; }
     setError('');
+    setNotice('');
     try {
       await generateVideo({
         prompt: prompt.trim(),
@@ -123,6 +151,10 @@ export default function VideoGenPanel() {
 
   const handleRemoveImage = () => setImage(null);
   const handleRemoveExtraImage = (idx: number) => setExtraImages((prev) => prev.filter((_, i) => i !== idx));
+  const handleCancel = () => {
+    cancelPolling();
+    setNotice('已停止本地提交或任务追踪；已创建的远端任务可能仍会继续。');
+  };
 
   return (
     <div className="flex flex-col h-full relative overflow-hidden animate-fade-in">
@@ -131,7 +163,7 @@ export default function VideoGenPanel() {
           {MODES.map((m) => (
             <button
               key={m.value}
-              onClick={() => setMode(m.value)}
+              onClick={() => { setMode(m.value); setError(''); setNotice(''); }}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-[var(--radius-sm)] transition-colors duration-150 ${
                 mode === m.value
                   ? 'surface-strong text-primary'
@@ -160,7 +192,7 @@ export default function VideoGenPanel() {
               {videoModels.length > 0 ? videoModels.map((m) => (
                 <button
                   key={m.id}
-                  onClick={() => { setSelectedModel(m.id); setShowModelDropdown(false); }}
+                  onClick={() => { setGenSetting('videoModel', m.id); setShowModelDropdown(false); setError(''); }}
                   className={`w-full text-left px-3 py-2 text-xs rounded-[var(--radius-sm)] mx-1 transition-colors ${
                     videoModel === m.id ? 'chip-active' : 'text-secondary hover:surface-hover'
                   }`}
@@ -315,6 +347,9 @@ export default function VideoGenPanel() {
                 </button>
               </div>
               <input ref={extraFileInputRef} type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleImageUpload(e, true)} />
+              <p className="mt-2 text-[10px] text-tertiary">
+                {mode === 'keyframes' ? '请按首帧、尾帧顺序上传，最多 8 张。' : '至少 2 张，按画面顺序上传，最多 8 张。'}
+              </p>
             </div>
           )}
 
@@ -329,23 +364,30 @@ export default function VideoGenPanel() {
             </div>
           )}
 
+          {notice && (
+            <div className="p-3 rounded-[var(--radius-sm)] text-xs text-secondary surface-strong" role="status">
+              {notice}
+            </div>
+          )}
+
           <div className="flex gap-3">
             {isGenerating ? (
               <button
-                onClick={cancelPolling}
+                onClick={handleCancel}
                 className="btn flex-1"
                 style={{ background: 'var(--error)', color: '#fff' }}
               >
                 <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
                   <rect x="7" y="7" width="10" height="10" rx="1.5" />
                 </svg>
-                停止生成
+                停止提交 / 追踪
               </button>
             ) : (
               <button
                 onClick={handleGenerate}
-                disabled={!prompt.trim() || !activeRelay}
+                disabled={!activeRelay || Boolean(validationError)}
                 className="btn btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={validationError || undefined}
               >
                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
@@ -364,7 +406,7 @@ export default function VideoGenPanel() {
                   onClick={() => useVideoStore.getState().clearCompletedTasks()}
                   className="text-[10px] font-medium text-tertiary hover:text-error transition-colors"
                 >
-                  清除已完成
+                  清除已结束
                 </button>
               </div>
               {tasks.map((task) => (
@@ -375,6 +417,7 @@ export default function VideoGenPanel() {
                       <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
                         task.status === 'completed' ? 'bg-[var(--success)]/10 text-[var(--success)]' :
                         task.status === 'failed' ? 'bg-error/10 text-error' :
+                        task.status === 'canceled' ? 'surface-muted text-tertiary' :
                         task.status === 'in_progress' ? 'chip-active animate-pulse' :
                         'chip'
                       }`}>
@@ -382,6 +425,7 @@ export default function VideoGenPanel() {
                         {task.status === 'in_progress' && '生成中'}
                         {task.status === 'completed' && '已完成'}
                         {task.status === 'failed' && '失败'}
+                        {task.status === 'canceled' && '已停止追踪'}
                       </span>
                       <button
                         onClick={() => useVideoStore.getState().removeTask(task.taskId)}
@@ -395,7 +439,7 @@ export default function VideoGenPanel() {
                     </div>
                   </div>
 
-                  {task.status !== 'completed' && task.status !== 'failed' && (
+                  {!['completed', 'failed', 'canceled'].includes(String(task.status)) && (
                     <div className="w-full h-1 surface-muted rounded-full overflow-hidden mb-2">
                       <div
                         className="h-full rounded-full transition-all duration-700"

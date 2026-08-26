@@ -4,6 +4,7 @@ import { useSettingsStore } from '../../store/settingsStore';
 import { getEnabledModels } from '../../store/settingsStore';
 import type { CanvasNode as CanvasNodeType, CanvasAIGenParams } from '../../types';
 import CanvasAIGenCard from './CanvasAIGenCard';
+import { getImageModels, normalizeImageSelection } from '../../config/imageGeneration';
 
 interface CanvasNodeProps {
   canvasId: string;
@@ -13,10 +14,6 @@ interface CanvasNodeProps {
   onStartConnection?: (fromNodeId: string, e: React.MouseEvent) => void;
   onEndConnection?: (targetNodeId: string) => void;
   isConnectionTarget?: boolean;
-}
-
-function getDefaultGenParams(model: string): CanvasAIGenParams {
-  return { model, size: '1024x1024', quality: 'standard', style: 'vivid', n: 1 };
 }
 
 function nodeTypeIcon(type: CanvasNodeType['type']) {
@@ -74,7 +71,7 @@ export default function CanvasNode({
   isConnectionTarget,
 }: CanvasNodeProps) {
   const { updateNode, removeNode } = useCanvasStore();
-  const { getActiveRelay, relays } = useSettingsStore();
+  const { getActiveRelay, relays, genSettings } = useSettingsStore();
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(node.content);
   const [isHovered, setIsHovered] = useState(false);
@@ -152,9 +149,26 @@ export default function CanvasNode({
   const renderContent = () => {
     if (node.type === 'ai-image') {
       const relay = node.relayId ? relays.find((r) => r.id === node.relayId) : getActiveRelay();
-      const enabledModels = getEnabledModels(relay);
-      const defaultModel = enabledModels.find((m) => m.supportsImageGen)?.id || enabledModels[0]?.id || 'dall-e-3';
-      const genParams = node.genParams ?? getDefaultGenParams(defaultModel);
+      const imageModels = getImageModels(getEnabledModels(relay), relay?.providerType);
+      const defaultModel = imageModels.find((model) => model.id === genSettings.imageModel)?.id ?? imageModels[0]?.id ?? 'dall-e-3';
+      const defaultSelection = normalizeImageSelection(
+        {
+          resolution: genSettings.resolution,
+          aspectRatio: genSettings.aspectRatio,
+          imageCount: genSettings.imageCount,
+          imageQuality: genSettings.imageQuality,
+          imageStyle: genSettings.imageStyle,
+        },
+        defaultModel,
+        relay?.providerType,
+      );
+      const genParams: CanvasAIGenParams = node.genParams ?? {
+        model: defaultModel,
+        size: defaultSelection.resolution,
+        quality: defaultSelection.imageQuality,
+        style: defaultSelection.imageStyle,
+        n: defaultSelection.imageCount,
+      };
       return (
         <div className="ai-gen-card">
           <CanvasAIGenCard

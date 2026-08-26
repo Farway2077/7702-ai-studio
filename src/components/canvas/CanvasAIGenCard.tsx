@@ -4,7 +4,10 @@ import { useSettingsStore } from '../../store/settingsStore';
 import { getEnabledModels } from '../../store/settingsStore';
 import { useCanvasAI } from '../../hooks/useCanvasAI';
 import { getPresetModels } from '../../api/adapters';
-import type { CanvasAIGenParams, ImageSize } from '../../types';
+import type { CanvasAIGenParams } from '../../types';
+import ImageGenerationSettings from '../image/ImageGenerationSettings';
+import ImageResultActions from '../image/ImageResultActions';
+import { getImageModels, normalizeImageSelection } from '../../config/imageGeneration';
 
 interface CanvasAIGenCardProps {
   canvasId: string;
@@ -18,18 +21,6 @@ interface CanvasAIGenCardProps {
   relayId?: string;
 }
 
-const SIZE_PRESETS: { label: string; value: ImageSize }[] = [
-  { label: '1024²', value: '1024x1024' },
-  { label: '512²', value: '512x512' },
-  { label: '2048²', value: '2048x2048' },
-  { label: '720p', value: '1280x720' },
-  { label: '1080p', value: '1920x1080' },
-  { label: '竖屏 720p', value: '720x1280' },
-  { label: '竖屏 1080p', value: '1080x1920' },
-  { label: '1792×1024', value: '1792x1024' },
-  { label: '1024×1792', value: '1024x1792' },
-];
-
 export default function CanvasAIGenCard({
   canvasId,
   nodeId,
@@ -42,12 +33,12 @@ export default function CanvasAIGenCard({
   relayId,
 }: CanvasAIGenCardProps) {
   const { updateNode, removeConnection, canvases } = useCanvasStore();
-  const { relays } = useSettingsStore();
-  const { generateImageOnCanvas } = useCanvasAI();
+  const { relays, getActiveRelay } = useSettingsStore();
+  const { generateImageOnCanvas, cancelImageGeneration } = useCanvasAI();
 
   const [showParams, setShowParams] = useState(false);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
-  const activeRelay = relayId ? relays.find((r) => r.id === relayId) : relays[0];
+  const activeRelay = relayId ? relays.find((r) => r.id === relayId) : getActiveRelay();
 
   const connectedNodes = useMemo(() => {
     const canvas = canvases.find((c) => c.id === canvasId);
@@ -60,14 +51,14 @@ export default function CanvasAIGenCard({
   const referenceImages = useMemo(
     () =>
       connectedNodes
-        .filter((n) => n.type === 'image' && n.url)
-        .map((n) => n.url as string),
+        .map((node) => {
+          if (node.type === 'image') return node.url;
+          if (node.type === 'ai-image') return node.generatedImages?.[0]?.url;
+          return undefined;
+        })
+        .filter((url): url is string => Boolean(url)),
     [connectedNodes],
   );
-
-  const setParam = <K extends keyof CanvasAIGenParams>(key: K, value: CanvasAIGenParams[K]) => {
-    updateNode(canvasId, nodeId, { genParams: { ...genParams, [key]: value } });
-  };
 
   const handlePromptChange = (value: string) => {
     updateNode(canvasId, nodeId, { content: value });
@@ -80,14 +71,31 @@ export default function CanvasAIGenCard({
 
   const handleRelayChange = (newRelayId: string) => {
     const newRelay = relays.find((r) => r.id === newRelayId);
-    const enabledModels = getEnabledModels(newRelay);
-    const newModel =
-      enabledModels.find((m) => m.supportsImageGen)?.id ||
-      enabledModels[0]?.id ||
-      '';
+    const enabledModels = getImageModels(
+      getEnabledModels(newRelay),
+      newRelay?.providerType,
+    );
+    const newModel = enabledModels[0]?.id || '';
+    const normalized = normalizeImageSelection(
+      {
+        resolution: genParams.size,
+        aspectRatio: '1:1',
+        imageCount: genParams.n,
+        imageQuality: genParams.quality,
+        imageStyle: genParams.style,
+      },
+      newModel,
+      newRelay?.providerType,
+    );
     updateNode(canvasId, nodeId, {
       relayId: newRelayId,
-      genParams: { ...genParams, model: newModel },
+      genParams: {
+        model: newModel,
+        size: normalized.resolution,
+        quality: normalized.imageQuality,
+        style: normalized.imageStyle,
+        n: normalized.imageCount,
+      },
     });
   };
 
@@ -95,7 +103,12 @@ export default function CanvasAIGenCard({
     removeConnection(canvasId, nodeId, targetId);
   };
 
-  const modelOptions = getEnabledModels(activeRelay);
+  const enabledModelOptions = getEnabledModels(activeRelay);
+  const presetModelOptions = getPresetModels(activeRelay?.providerType ?? 'openai');
+  const modelOptions = getImageModels(
+    enabledModelOptions.length > 0 ? enabledModelOptions : presetModelOptions,
+    activeRelay?.providerType,
+  );
 
   return (
     <div className="flex flex-col gap-2">
@@ -163,79 +176,20 @@ export default function CanvasAIGenCard({
             </select>
           </div>
 
-          <div>
-            <label className="block text-[9px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-tertiary)' }}>模型</label>
-            <select
-              value={genParams.model}
-              onChange={(e) => setParam('model', e.target.value)}
-              className="w-full px-2.5 py-1.5 text-[11px] font-medium outline-none select"
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              {modelOptions.length > 0 ? (
-                modelOptions.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name}</option>
-                ))
-              ) : (
-                getPresetModels(activeRelay?.providerType ?? 'openai').map((m) => (
-                  <option key={m.id} value={m.id}>{m.name}</option>
-                ))
-              )}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-[9px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-tertiary)' }}>尺寸</label>
-            <select
-              value={genParams.size}
-              onChange={(e) => setParam('size', e.target.value as ImageSize)}
-              className="w-full px-2.5 py-1.5 text-[11px] font-medium outline-none select"
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              {SIZE_PRESETS.map((s) => (
-                <option key={s.value} value={s.value}>{s.label}</option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-3 gap-1.5">
-            <div>
-              <label className="block text-[9px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-tertiary)' }}>质量</label>
-              <select
-                value={genParams.quality}
-                onChange={(e) => setParam('quality', e.target.value as 'standard' | 'hd')}
-                className="w-full px-2 py-1.5 text-[11px] font-medium outline-none select"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <option value="standard">标准</option>
-                <option value="hd">HD</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[9px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-tertiary)' }}>风格</label>
-              <select
-                value={genParams.style}
-                onChange={(e) => setParam('style', e.target.value as 'vivid' | 'natural')}
-                className="w-full px-2 py-1.5 text-[11px] font-medium outline-none select"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <option value="vivid">鲜明</option>
-                <option value="natural">自然</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[9px] font-semibold uppercase tracking-wider mb-1" style={{ color: 'var(--text-tertiary)' }}>数量</label>
-              <select
-                value={genParams.n}
-                onChange={(e) => setParam('n', Number(e.target.value))}
-                className="w-full px-2 py-1.5 text-[11px] font-medium outline-none select"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                {[1, 2, 3, 4].map((n) => (
-                  <option key={n} value={n}>{n}</option>
-                ))}
-              </select>
-            </div>
-          </div>
+          <ImageGenerationSettings
+            models={modelOptions}
+            protocol={activeRelay?.providerType ?? 'openai'}
+            value={{
+              model: genParams.model,
+              size: genParams.size,
+              quality: genParams.quality,
+              style: genParams.style,
+              n: genParams.n,
+            }}
+            onChange={(next) => updateNode(canvasId, nodeId, { genParams: next })}
+            compact
+            stopPointerPropagation
+          />
         </div>
       )}
 
@@ -243,7 +197,7 @@ export default function CanvasAIGenCard({
       {connectedNodes.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-tertiary)' }}>
-            参考图（{referenceImages.length}）
+            参考输入 · 使用首张可用图片
           </span>
           <div className="flex gap-2 min-h-[68px] overflow-auto pb-0.5">
             {connectedNodes.map((n) => (
@@ -294,18 +248,27 @@ export default function CanvasAIGenCard({
       {generatedImages && generatedImages.length > 0 && (
         <div className="grid grid-cols-2 gap-2">
           {generatedImages.map((img, i) => (
-            <button
+            <div
               key={img.id}
-              onClick={() => setPreviewIdx(i)}
-              className="relative overflow-hidden transition-transform hover:scale-[1.01]"
+              className="group/image relative overflow-hidden transition-transform hover:scale-[1.01]"
               style={{
                 borderRadius: 10,
                 border: '1px solid var(--border)',
                 aspectRatio: '1',
               }}
             >
-              <img src={img.url} alt={`生成图 ${i + 1}`} className="w-full h-full object-cover" />
-            </button>
+              <button
+                type="button"
+                onClick={() => setPreviewIdx(i)}
+                className="w-full h-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+                aria-label={`预览生成图 ${i + 1}`}
+              >
+                <img src={img.url} alt={`生成图 ${i + 1}`} className="w-full h-full object-cover" />
+              </button>
+              <div className="absolute right-1.5 bottom-1.5 opacity-0 group-hover/image:opacity-100 group-focus-within/image:opacity-100 transition-opacity">
+                <ImageResultActions url={img.url} fileName={`canvas-image-${img.id}.png`} compact />
+              </div>
+            </div>
           ))}
         </div>
       )}
@@ -335,18 +298,20 @@ export default function CanvasAIGenCard({
 
       {/* Generate button — 仿照参考项目 .gen-btn */}
       <button
-        onClick={handleGenerate}
-        disabled={!prompt.trim() || genStatus === 'generating'}
+        onClick={genStatus === 'generating' ? cancelImageGeneration : handleGenerate}
+        disabled={!prompt.trim() && genStatus !== 'generating'}
         className="w-full py-2 rounded-[var(--radius-sm)] text-[11px] font-semibold tracking-wide uppercase transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         style={{
           background:
-            prompt.trim() && genStatus !== 'generating'
-              ? 'var(--accent)'
+            genStatus === 'generating'
+              ? 'var(--error)'
+              : prompt.trim()
+                ? 'var(--accent)'
               : 'var(--surface-muted)',
-          color: prompt.trim() && genStatus !== 'generating' ? '#fff' : 'var(--text-tertiary)',
+          color: prompt.trim() || genStatus === 'generating' ? '#fff' : 'var(--text-tertiary)',
         }}
       >
-        {genStatus === 'generating' ? '生成中…' : '生成图片'}
+        {genStatus === 'generating' ? '停止生成' : genStatus === 'error' ? '重试生成' : '生成图片'}
       </button>
 
       {/* Preview modal */}
@@ -371,6 +336,12 @@ export default function CanvasAIGenCard({
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
+          <div className="absolute top-5 left-5">
+            <ImageResultActions
+              url={generatedImages[previewIdx].url}
+              fileName={`canvas-image-${generatedImages[previewIdx].id}.png`}
+            />
+          </div>
           {generatedImages[previewIdx].revisedPrompt && (
             <div className="absolute bottom-5 left-1/2 -translate-x-1/2 max-w-lg px-4 py-2.5 rounded-[var(--radius-sm)] text-xs" style={{ background: 'var(--surface-elevated)', color: 'var(--text)' }}>
               {generatedImages[previewIdx].revisedPrompt}
