@@ -14,6 +14,7 @@ const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'
 const STRIP_REQ_HEADERS = new Set([
   'host',
   'x-proxy-target',
+  'cookie',
   'connection',
   'proxy-connection',
   'keep-alive',
@@ -44,6 +45,7 @@ const STRIP_RES_HEADERS = new Set([
   'trailer',
   'upgrade',
   'x-frame-options',
+  'set-cookie',
   'content-length',
   'content-encoding',
   'transfer-encoding',
@@ -206,6 +208,7 @@ export async function handleProxyRequest(req, res, overrides = {}) {
   let timeoutId;
   let abortHandler;
   let timedOut = false;
+  let clientAborted = false;
 
   try {
     if (typeof targetBase !== 'string' || !targetBase.trim()) {
@@ -222,8 +225,13 @@ export async function handleProxyRequest(req, res, overrides = {}) {
       timedOut = true;
       controller.abort();
     }, config.timeoutMs);
-    abortHandler = () => controller.abort(new Error('Client aborted request'));
+    abortHandler = () => {
+      if (res.writableEnded) return;
+      clientAborted = true;
+      controller.abort(new Error('Client aborted request'));
+    };
     req.once?.('aborted', abortHandler);
+    res.once?.('close', abortHandler);
 
     const upstream = await fetch(targetUrl, {
       method,
@@ -259,14 +267,33 @@ export async function handleProxyRequest(req, res, overrides = {}) {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          res.write(value);
+          if (res.destroyed || res.writableEnded) {
+            await reader.cancel();
+            break;
+          }
+          const ok = res.write(value);
+          if (ok === false && typeof res.once === 'function') {
+            await new Promise((resolve) => {
+              const onDone = () => {
+                res.removeListener?.('drain', onDone);
+                res.removeListener?.('close', onDone);
+                resolve();
+              };
+              res.once('drain', onDone);
+              res.once('close', onDone);
+            });
+          }
         }
       } finally {
         reader.releaseLock();
       }
     }
-    res.end();
+    if (!res.writableEnded) res.end();
   } catch (error) {
+    if (clientAborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
     const isClientError = error instanceof ProxyRequestError;
     const message = error instanceof Error ? error.message : 'Proxy error';
     if (!isClientError) console.error('[Proxy]', message);
@@ -277,12 +304,15 @@ export async function handleProxyRequest(req, res, overrides = {}) {
         : (timedOut ? 504 : 502);
       const responseMessage = timedOut ? 'Upstream request timed out' : message;
       res.end(isClientError ? message : `Proxy error: ${responseMessage}`);
-    } else {
+    } else if (!res.writableEnded) {
       res.end();
     }
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
-    if (abortHandler) req.removeListener?.('aborted', abortHandler);
+    if (abortHandler) {
+      req.removeListener?.('aborted', abortHandler);
+      res.removeListener?.('close', abortHandler);
+    }
   }
 }
 

@@ -1,295 +1,275 @@
-import { useState, type ReactNode } from 'react';
-import { useChatStore } from '../../store/chatStore';
+import { useMemo, useState } from 'react';
 import { useCanvasStore } from '../../store/canvasStore';
-import { useUIStore, type AppMode } from '../../store/uiStore';
+import { useUIStore } from '../../store/uiStore';
+import { CANVAS_TEMPLATES } from '../../config/canvasTemplates';
+import { importCanvasFromJson } from '../../utils/canvasExport';
+import { getDesktopAPI, isDesktopApp } from '../../utils/desktop';
 
 export default function Sidebar() {
-  const {
-    conversations,
-    activeConversationId,
-    setActiveConversation,
-    newConversation,
-    deleteConversation,
-  } = useChatStore();
-
   const {
     canvases,
     activeCanvasId,
     setActiveCanvas,
     newCanvas,
+    createCanvasFromTemplate,
+    duplicateCanvas,
+    importCanvas,
     deleteCanvas,
     renameCanvas,
   } = useCanvasStore();
 
-  const { appMode, enterChat, enterCanvas } = useUIStore();
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const { sidebarCollapsed, setSidebarCollapsed, pushToast } = useUIStore();
 
-  const switchMode = (mode: AppMode) => {
-    if (mode === 'chat') enterChat();
-    else enterCanvas();
-    setMobileOpen(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [showTemplates, setShowTemplates] = useState(false);
+
+  const handleImportCanvas = async () => {
+    try {
+      const parsed = await importCanvasFromJson();
+      if (!parsed) return;
+      importCanvas(parsed);
+      pushToast(`已导入画布「${parsed.title || '导入画布'}」`, 'success');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '导入画布失败', 'error');
+    }
   };
 
-  const handleNewChat = () => {
-    newConversation();
-    if (appMode !== 'chat') enterChat();
+  const startRename = (id: string, currentTitle: string) => {
+    setRenamingId(id);
+    setRenameDraft(currentTitle);
   };
 
-  const handleNewCanvas = () => {
-    newCanvas();
-    if (appMode !== 'canvas') enterCanvas();
+  const commitRename = (id: string) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed) renameCanvas(id, trimmed);
+    setRenamingId(null);
   };
 
-  const handleSelectConversation = (id: string) => {
-    setActiveConversation(id);
-    if (appMode !== 'chat') enterChat();
-    setMobileOpen(false);
-  };
+  const filteredCanvases = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return canvases;
+    return canvases.filter((c) => c.title.toLowerCase().includes(q));
+  }, [canvases, searchQuery]);
 
-  const handleSelectCanvas = (id: string) => {
-    setActiveCanvas(id);
-    if (appMode !== 'canvas') enterCanvas();
-    setMobileOpen(false);
-  };
-
-  const modeBtn = (mode: AppMode, label: string, icon: ReactNode) => {
-    const isActive = appMode === mode;
-    return (
-      <button
-        onClick={() => switchMode(mode)}
-        className={`flex items-center gap-2.5 w-full px-3 py-2 rounded-md text-sm font-medium transition-colors duration-150 ${
-          isActive
-            ? 'surface-muted text-primary'
-            : 'text-secondary hover:bg-[var(--surface-muted)] hover:text-primary'
-        }`}
-      >
-        <span style={{ color: isActive ? 'var(--accent)' : 'var(--text-tertiary)' }}>{icon}</span>
-        {label}
-      </button>
-    );
-  };
+  const desktop = isDesktopApp();
 
   return (
-    <>
-       <button
-        onClick={() => setMobileOpen(!mobileOpen)}
-        className="lg:hidden fixed top-3 left-3 z-50 p-2.5 surface-strong rounded-lg"
-        aria-label="切换侧边栏"
-      >
-        <svg className="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d={mobileOpen ? 'M6 18L18 6M6 6l12 12' : 'M4 6h16M4 12h16M4 18h16'} />
-        </svg>
-      </button>
-
-      <aside
-        className={`${
-          mobileOpen ? 'translate-x-0' : '-translate-x-full'
-        } lg:translate-x-0 fixed lg:relative inset-y-0 left-0 z-40 w-[260px] flex flex-col p-3 gap-3 transition-transform duration-300 lg:duration-0`}
-      >
-        {/* Brand */}
-        <div className="surface-strong rounded-[var(--radius-md)] p-3">
-          <div className="flex items-center gap-2.5 px-1">
-            <div
-              className="w-9 h-9 rounded-[10px] flex items-center justify-center text-white relative"
-              style={{
-                background: 'linear-gradient(135deg, var(--aurora-cyan), var(--aurora-teal), var(--aurora-violet))',
-                boxShadow: '0 0 14px rgba(99,102,241,0.3), inset 0 1px 0 rgba(255,255,255,0.2)',
-              }}
+    <aside
+      className={`shrink-0 flex flex-col border-r border-default transition-all duration-250 ease-out overflow-hidden relative z-20 ${
+        sidebarCollapsed
+          ? 'w-0 opacity-0 border-r-0 pointer-events-none'
+          : 'w-[232px] opacity-100'
+      }`}
+      style={{
+        background: 'var(--surface-strong)',
+        backdropFilter: 'blur(20px) saturate(1.4)',
+      }}
+    >
+      <div className="w-[232px] h-full flex flex-col p-2.5 gap-2.5">
+        {/* New / Templates / Import */}
+        <div className="space-y-1.5">
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => newCanvas()}
+              className="btn btn-primary flex-1 py-1.5 text-xs"
             >
-              <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
-              </svg>
-            </div>
-            <div className="flex flex-col">
-              <span className="text-base font-bold tracking-tight leading-none">
-                <span className="gradient-text-shimmer">7702</span>
-                <span className="font-light ml-1" style={{ color: 'var(--text-tertiary)' }}>画布</span>
-              </span>
-              <span className="text-[10px] text-tertiary mt-1">多模型创作工作台</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Mode switcher + contextual new button */}
-        <div className="surface-strong rounded-[var(--radius-md)] p-2 flex flex-col gap-1">
-          <div className="px-1 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-tertiary">
-            切换模式
-          </div>
-          {modeBtn('chat', '对话模式', (
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-            </svg>
-          ))}
-          {modeBtn('canvas', '画布模式', (
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM6 10h12M6 14h12M6 18h12" />
-            </svg>
-          ))}
-
-          <div className="h-px bg-[var(--border)] my-1" />
-
-          {appMode === 'chat' ? (
-            <button onClick={handleNewChat} className="btn btn-primary w-full justify-center">
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
               </svg>
-              新对话
+              新建画布
             </button>
-          ) : (
-            <button onClick={handleNewCanvas} className="btn btn-primary w-full justify-center">
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
-              </svg>
-              新画布
+            <button
+              type="button"
+              onClick={() => setShowTemplates((v) => !v)}
+              className={`px-2.5 rounded-[10px] border text-xs font-medium transition-colors ${
+                showTemplates
+                  ? 'border-[var(--border-accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-default text-secondary hover:bg-[var(--surface-muted)] hover:text-primary'
+              }`}
+              title="从预设模板创建"
+            >
+              模板
             </button>
+          </div>
+
+          {showTemplates && (
+            <div className="rounded-[12px] p-1.5 border border-default bg-[var(--bg-subtle)] space-y-1 animate-fade-in">
+              {CANVAS_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => {
+                    createCanvasFromTemplate(tpl.id);
+                    setShowTemplates(false);
+                    pushToast(`已创建「${tpl.name}」`, 'success', 1800);
+                  }}
+                  className="w-full text-left px-2 py-1.5 rounded-[8px] hover:bg-[var(--surface-muted)] transition-colors"
+                >
+                  <div className="text-[11px] font-semibold text-primary truncate">{tpl.name}</div>
+                  <div className="text-[10px] text-tertiary truncate">{tpl.badge}</div>
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowTemplates(false);
+                  void handleImportCanvas();
+                }}
+                className="w-full text-left px-2 py-1.5 rounded-[8px] text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
+              >
+                + 导入 .canvas.json 文件
+              </button>
+            </div>
           )}
         </div>
 
-        {/* History / Canvas list */}
-        <div className="flex-1 min-h-0 flex flex-col surface-strong rounded-[var(--radius-md)] overflow-hidden">
-          <div className="px-3 py-2.5 border-b border-default flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-tertiary">
-              {appMode === 'chat' ? '对话历史' : '画布历史'}
+        {/* Canvas list */}
+        <div className="flex-1 min-h-0 flex flex-col rounded-[12px] border border-default bg-[var(--bg-subtle)] overflow-hidden">
+          <div className="px-3 py-2 border-b border-default flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-tertiary">
+              我的画布
             </span>
-            <span className="text-[11px] text-tertiary">
-              {appMode === 'chat' ? conversations.length : canvases.length}
-            </span>
+            <span className="text-[10px] text-tertiary tabular-nums">{canvases.length}</span>
           </div>
 
-          {appMode === 'chat' ? (
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {conversations.map((conv) => {
-                const isActive = activeConversationId === conv.id;
-                return (
-                  <div
-                    key={conv.id}
-                    onClick={() => handleSelectConversation(conv.id)}
-                    className={`group flex items-center gap-2.5 px-3 py-2 rounded-md cursor-pointer text-sm transition-colors duration-150 ${
-                      isActive
-                        ? 'surface-muted text-primary'
-                        : 'text-secondary hover:bg-[var(--surface-muted)] hover:text-primary'
-                    }`}
-                  >
-                    <svg className={`w-4 h-4 shrink-0 ${isActive ? 'text-[var(--accent)]' : 'text-tertiary'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-                    </svg>
-                    <span className="flex-1 truncate font-medium">{conv.title}</span>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); deleteConversation(conv.id); }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded transition-colors hover:text-error"
-                      title="删除对话"
-                    >
-                      <svg className="w-3.5 h-3.5 text-tertiary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                      </svg>
-                    </button>
-                  </div>
-                );
-              })}
-              {conversations.length === 0 && (
-                <div className="text-center py-10 px-4">
-                  <div className="w-10 h-10 mx-auto mb-3 rounded-md surface-muted flex items-center justify-center">
-                    <svg className="w-5 h-5 text-tertiary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-                    </svg>
-                  </div>
-                  <p className="text-xs text-tertiary">暂无对话</p>
-                  <p className="text-[10px] text-tertiary mt-1">点击上方开始新对话</p>
-                </div>
-              )}
+          {canvases.length > 4 && (
+            <div className="px-2 pt-2">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="筛选画布…"
+                className="input px-2.5 py-1 text-xs"
+              />
             </div>
-          ) : (
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {canvases.map((cv) => {
-                const isActive = activeCanvasId === cv.id;
-                return (
-                  <div
-                    key={cv.id}
-                    onClick={() => handleSelectCanvas(cv.id)}
-                    className={`group flex items-center gap-2.5 px-3 py-2 rounded-md cursor-pointer text-sm transition-colors duration-150 ${
-                      isActive
-                        ? 'surface-muted text-primary'
-                        : 'text-secondary hover:bg-[var(--surface-muted)] hover:text-primary'
-                    }`}
-                  >
-                    <svg className={`w-4 h-4 shrink-0 ${isActive ? 'text-[var(--accent)]' : 'text-tertiary'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM6 10h12M6 14h12M6 18h12" />
-                    </svg>
-                    <span className="flex-1 truncate font-medium">{cv.title}</span>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const next = window.prompt('重命名画布', cv.title);
-                        if (next !== null) renameCanvas(cv.id, next);
+          )}
+
+          <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+            {filteredCanvases.map((cv) => {
+              const isActive = activeCanvasId === cv.id;
+              const isRenaming = renamingId === cv.id;
+              return (
+                <div
+                  key={cv.id}
+                  onClick={() => !isRenaming && setActiveCanvas(cv.id)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    startRename(cv.id, cv.title);
+                  }}
+                  className={`group flex items-center gap-2 px-2.5 py-2 rounded-[9px] cursor-pointer text-xs transition-all duration-150 ${
+                    isActive
+                      ? 'bg-[var(--accent-soft)] text-primary'
+                      : 'text-secondary hover:bg-[var(--surface-muted)] hover:text-primary'
+                  }`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ background: isActive ? 'var(--accent)' : 'var(--border-strong)' }}
+                  />
+                  {isRenaming ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => commitRename(cv.id)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Enter') commitRename(cv.id);
+                        if (e.key === 'Escape') setRenamingId(null);
                       }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded transition-colors hover:text-[var(--accent)]"
-                      title="重命名"
-                    >
-                      <svg className="w-3.5 h-3.5 text-tertiary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                      </svg>
-                    </button>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); deleteCanvas(cv.id); }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded transition-colors hover:text-error"
-                      title="删除画布"
-                    >
-                      <svg className="w-3.5 h-3.5 text-tertiary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                      </svg>
-                    </button>
-                  </div>
-                );
-              })}
-              {canvases.length === 0 && (
-                <div className="text-center py-10 px-4">
-                  <div className="w-10 h-10 mx-auto mb-3 rounded-md surface-muted flex items-center justify-center">
-                    <svg className="w-5 h-5 text-tertiary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM6 10h12M6 14h12M6 18h12" />
-                    </svg>
-                  </div>
-                  <p className="text-xs text-tertiary">暂无画布</p>
-                  <p className="text-[10px] text-tertiary mt-1">点击上方创建新画布</p>
+                      className="input flex-1 min-w-0 px-1.5 py-0.5 text-xs"
+                    />
+                  ) : (
+                    <>
+                      <div className="flex-1 min-w-0">
+                        <div className="truncate font-medium">{cv.title}</div>
+                        <div className="text-[10px] text-tertiary">{cv.nodes.length} 个节点</div>
+                      </div>
+                      <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            duplicateCanvas(cv.id);
+                            pushToast('已复制画布副本', 'success', 1600);
+                          }}
+                          className="p-1 rounded hover:text-[var(--accent)]"
+                          title="复制画布"
+                        >
+                          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startRename(cv.id, cv.title);
+                          }}
+                          className="p-1 rounded hover:text-[var(--accent)]"
+                          title="重命名"
+                        >
+                          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteCanvas(cv.id);
+                          }}
+                          className="p-1 rounded hover:text-error"
+                          title="删除画布"
+                        >
+                          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                          </svg>
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })}
+            {filteredCanvases.length === 0 && (
+              <div className="text-center py-8 px-3 text-xs text-tertiary">
+                {searchQuery ? '无匹配画布' : '暂无画布'}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-tertiary">
+          {desktop ? (
+            <button
+              type="button"
+              onClick={() => void getDesktopAPI()?.storage.openDir()}
+              className="flex items-center gap-1.5 hover:text-[var(--accent)] transition-colors truncate"
+              title="所有画布与高清图片无损保存在本地磁盘"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0" />
+              <span className="truncate">本地磁盘存储</span>
+            </button>
+          ) : (
+            <span className="text-[10px]">本地存储</span>
           )}
-        </div>
-
-        {/* Footer links */}
-        <div className="flex items-center justify-between gap-2 px-1">
-          <a
-            href="https://youmind.com/zh-CN/gpt-image-2-prompts"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1.5 text-[11px] text-tertiary hover:text-[var(--accent)] transition-colors"
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            className="text-[10px] hover:text-primary transition-colors shrink-0"
+            title="收起 (Ctrl+B)"
           >
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" />
-            </svg>
-            提示词推荐
-          </a>
-          <a
-            href="https://space.bilibili.com/359683502"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1.5 text-[11px] text-tertiary hover:text-[#00A1D6] transition-colors"
-          >
-            <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">
-              <path d="M17.813 4.653h.854c1.51.054 2.769.578 3.773 1.574 1.004.995 1.524 2.249 1.56 3.76v7.36c-.036 1.51-.556 2.769-1.56 3.773s-2.262 1.524-3.773 1.56H5.333c-1.51-.036-2.769-.556-3.773-1.56S.036 18.858 0 17.347v-7.36c.036-1.511.556-2.765 1.56-3.76 1.004-.996 2.262-1.52 3.773-1.574h.774l-1.174-1.12a1.234 1.234 0 0 1-.373-.906c0-.356.124-.658.373-.907l.027-.027c.267-.249.573-.373.92-.373.347 0 .653.124.92.373L9.653 4.44c.071.071.134.142.187.213h4.267a.836.836 0 0 1 .16-.213l2.853-2.747c.267-.249.573-.373.92-.373.347 0 .662.151.929.4.267.249.391.551.391.907 0 .355-.124.657-.373.906zM5.333 7.24c-.746.018-1.373.276-1.88.773-.506.498-.769 1.13-.786 1.894v7.52c.017.764.28 1.395.786 1.893.507.498 1.134.756 1.88.773h13.334c.746-.017 1.373-.275 1.88-.773.506-.498.769-1.129.786-1.893v-7.52c-.017-.765-.28-1.396-.786-1.894-.507-.497-1.134-.755-1.88-.773zM8 11.107c.373 0 .684.124.933.373.25.249.383.569.4.96H6.667c.017-.391.15-.711.4-.96.249-.249.56-.373.933-.373zm8 0c.373 0 .684.124.933.373.25.249.383.569.4.96h-2.666c.017-.391.15-.711.4-.96.249-.249.56-.373.933-.373z" />
-            </svg>
-            Farway2077
-          </a>
+            收起
+          </button>
         </div>
-      </aside>
-
-      {mobileOpen && (
-        <div
-          className="lg:hidden fixed inset-0 z-30 animate-fade-in"
-          style={{ background: 'rgba(0,0,0,0.3)' }}
-          onClick={() => setMobileOpen(false)}
-        />
-      )}
-    </>
+      </div>
+    </aside>
   );
 }

@@ -19,6 +19,7 @@ export interface Message {
   role: 'user' | 'assistant' | 'system';
   content: string;
   rawContent?: MessageContent[];
+  referenceImage?: string;
   images?: GeneratedImage[];
   timestamp: number;
   isStreaming?: boolean;
@@ -41,7 +42,38 @@ export interface Conversation {
 }
 
 // ============ 无限画布 ============
-export type CanvasNodeType = 'text' | 'image' | 'link' | 'ai' | 'ai-image';
+export type CanvasNodeType =
+  | 'text'
+  | 'sticky'
+  | 'image'
+  | 'link'
+  | 'ai'
+  | 'ai-image'
+  | 'ai-video'
+  | 'group';
+
+export type CanvasNodeColor =
+  | 'default'
+  | 'indigo'
+  | 'violet'
+  | 'sky'
+  | 'emerald'
+  | 'amber'
+  | 'rose';
+
+export type CanvasGridMode = 'dots' | 'lines' | 'none';
+export type CanvasWireStyle = 'bezier' | 'step' | 'straight';
+export type CanvasToolMode = 'select' | 'pan';
+export type CanvasAlignMode =
+  | 'left'
+  | 'center-x'
+  | 'right'
+  | 'top'
+  | 'center-y'
+  | 'bottom'
+  | 'distribute-h'
+  | 'distribute-v'
+  | 'tidy';
 
 export type AiImageGenStatus = 'idle' | 'generating' | 'done' | 'error';
 
@@ -51,6 +83,23 @@ export interface CanvasAIGenParams {
   quality: ImageQuality;
   style: ImageStyle;
   n: number;
+}
+
+export interface CanvasVideoGenParams {
+  model: string;
+  mode: VideoGenMode;
+  width: number;
+  height: number;
+  num_frames: number;
+  frame_rate: number;
+  negative_prompt?: string;
+}
+
+export interface CanvasEdge {
+  id: string;
+  from: string;
+  to: string;
+  label?: string;
 }
 
 export interface CanvasNode {
@@ -63,14 +112,27 @@ export interface CanvasNode {
   content: string;
   title?: string;
   url?: string;
+  color?: CanvasNodeColor;
+  zIndex?: number;
+  locked?: boolean;
+  collapsed?: boolean;
   isStreaming?: boolean;
   error?: string;
+  // ai 问答卡片专用字段
+  aiPrompt?: string;
+  aiModel?: string;
   // ai-image 卡片专用字段
   genParams?: CanvasAIGenParams;
   genStatus?: AiImageGenStatus;
   generatedImages?: GeneratedImage[];
+  // ai-video 卡片专用字段
+  videoParams?: CanvasVideoGenParams;
+  videoTaskId?: string;
+  videoStatus?: 'idle' | 'queued' | 'in_progress' | 'completed' | 'failed' | 'canceled';
+  videoProgress?: number;
+  generatedVideo?: GeneratedVideo;
   relayId?: string;
-  // 连接到其他卡片的 node id 列表（用于参考图等输入）
+  // 连接到其他卡片的 node id 列表（兼容旧版 ai-image 参考图连接）
   connections?: string[];
   createdAt: number;
   updatedAt: number;
@@ -86,6 +148,7 @@ export interface Canvas {
   id: string;
   title: string;
   nodes: CanvasNode[];
+  edges?: CanvasEdge[];
   view: CanvasView;
   createdAt: number;
   updatedAt: number;
@@ -100,6 +163,13 @@ export const PER_MODEL_PROTOCOL_OPTIONS: ApiProviderType[] = ['openai', 'gemini'
 
 /** 协议固定、不支持单模型覆盖的平台 ID */
 export const FIXED_PROTOCOL_PROVIDER_IDS = new Set(['volcengine']);
+
+export interface RelayFetchStatus {
+  status: 'idle' | 'loading' | 'ok' | 'error';
+  error?: string;
+  usedPresets?: boolean;
+  updatedAt?: number;
+}
 
 export interface RelayConfig {
   id: string;

@@ -1,17 +1,14 @@
 /**
- * API 适配器 — 统一 OpenAI 兼容接口 / Gemini / 火山方舟的调用方式
+ * API 适配器 — 统一 OpenAI 兼容接口 / Gemini / APIMart / 火山方舟的调用方式
  *
- * 所有请求通过本地 Vite 代理 (/proxy) 转发，避免浏览器 CORS 限制。
- * 代理通过 X-Proxy-Target 头获取目标 baseUrl，路径去掉 /proxy 前缀后拼接到 baseUrl。
+ * 浏览器端所有请求通过本地代理 (/proxy) 转发，避免 CORS 与 CSP 限制。
+ * 代理通过 X-Proxy-Target 头获取目标 origin/baseUrl，路径去掉 /proxy 前缀后拼接到目标地址。
  *
  * 支持的协议：
  * - openai: OpenAI 兼容接口（/v1/chat/completions, /v1/images/generations, /v1/images/edits）
- * - gemini: Google Gemini 接口（/v1beta/models/{model}:generateContent）
+ * - gemini: Google Gemini 接口（/v1beta/models/{model}:streamGenerateContent / :generateContent）
  * - apimart: APIMart 异步任务接口（/v1/images/generations → /v1/tasks/{id} 轮询）
  * - volcengine: 火山方舟（OpenAI 兼容 + /api/v3/images/generations）
- *
- * 异步协议：部分中转站的图片生成接口会返回 task_id 而非直接返回图片，
- * 此时自动轮询 /v1/images/tasks/{task_id} 或 /v1/tasks/{task_id} 直到任务完成。
  */
 import type {
   ApiAdapter,
@@ -33,39 +30,82 @@ import {
   PER_MODEL_PROTOCOL_OPTIONS,
   FIXED_PROTOCOL_PROVIDER_IDS,
 } from '../types';
+import { abortError, sleepMs } from '../utils/async';
+import { buildProviderRequest, dataUrlToBlob, fetchMediaBlob } from '../utils/url';
 
-// ==================== 代理辅助函数 ====================
+// ==================== 请求与错误处理辅助 ====================
 
-/**
- * 判断是否应通过本地 /proxy 前缀转发请求。
- * - 开发模式（vite dev）：vite 中间件提供 /proxy
- * - 生产模式：server.mjs 提供 /proxy；若部署到纯静态主机则需另配反代
- * - 判断依据：开发模式用 import.meta.env.DEV；生产模式也走 /proxy（由 server.mjs 处理）
- */
-function shouldUseProxy(): boolean {
-  // 开发模式一定有代理；生产模式通过 /proxy 由 server.mjs 处理
-  // 仅当部署到无 /proxy 端点的纯静态主机时为 false（此时直接请求目标会受 CORS 限制）
-  if (typeof window === 'undefined') return false;
-  // vite dev 或通过 server.mjs 部署时，location.pathname 通常为 /，走 /proxy
-  // 这里始终返回 true，依赖部署侧提供 /proxy 端点
-  return true;
-}
-
-function buildUrl(baseUrl: string, apiPath: string): string {
-  const base = baseUrl.replace(/\/$/, '');
-  const path = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
-  if (shouldUseProxy()) {
-    return `/proxy${path}`;
+function formatUpstreamError(prefix: string, status: number, rawBody: string): string {
+  const trimmed = rawBody.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const nested = parsed.error as Record<string, unknown> | string | undefined;
+      const msg =
+        (typeof nested === 'string' ? nested : nested?.message) ||
+        parsed.message ||
+        parsed.detail;
+      if (typeof msg === 'string' && msg.trim()) {
+        return `${prefix} (${status}): ${msg.trim()}`;
+      }
+    } catch {
+      // 非 JSON 文本直接截断展示
+    }
+    const snippet = trimmed.length > 320 ? `${trimmed.slice(0, 320)}…` : trimmed;
+    return `${prefix} (${status}): ${snippet}`;
   }
-  return `${base}${path}`;
+  return `${prefix} (${status})`;
 }
 
-function proxyHeaders(baseUrl: string, extra?: Record<string, string>): Record<string, string> {
+function isOfficialGeminiBase(baseUrl: string): boolean {
+  try {
+    const hostname = new URL(baseUrl).hostname.toLowerCase();
+    return hostname === 'generativelanguage.googleapis.com' || hostname.endsWith('.googleapis.com');
+  } catch {
+    return false;
+  }
+}
+
+function geminiAuthHeaders(ctx: RelayContext, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
-  if (shouldUseProxy()) {
-    headers['X-Proxy-Target'] = baseUrl.replace(/\/$/, '');
+  if (ctx.apiKey) {
+    headers['x-goog-api-key'] = ctx.apiKey;
+    if (!isOfficialGeminiBase(ctx.baseUrl)) {
+      headers.Authorization = `Bearer ${ctx.apiKey}`;
+    }
   }
   return headers;
+}
+
+function openaiAuthHeaders(ctx: RelayContext, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  if (ctx.apiKey) {
+    headers.Authorization = `Bearer ${ctx.apiKey}`;
+  }
+  return headers;
+}
+
+function inferModelInfo(id: string, displayName?: string): ModelInfo {
+  const lower = id.toLowerCase();
+  const family = inferImageModelFamily(id);
+  const supportsImageGen =
+    family !== 'generic' ||
+    /(?:^|[-_/])(flux|ideogram|midjourney|seedream|kolors|recraft|sdxl|stable-diffusion|jimeng|cogview|wanx-?v?\d*[-_]?image|qwen-image)(?:$|[-_./\d])/.test(lower);
+  const supportsVideoGen =
+    /(?:^|[-_/])(sora|veo|kling|runway|luma|pika|vidu|hailuo|seedance|agnes-video|cogvideo|wan2?\.\d|minimax-video|video-gen)/.test(lower) ||
+    lower.includes('-video') ||
+    lower.includes('_video');
+  const supportsVision =
+    supportsImageGen ||
+    /(?:gpt-4o|gpt-4\.1|gpt-5|o3|o4|claude-3|claude-4|gemini-|qwen.*vl|glm-4v|vision|pixtral|llava|internvl|doubao-vision|doubao-1\.5-vision)/.test(lower);
+
+  return {
+    id,
+    name: displayName || id,
+    ...(supportsVision ? { supportsVision: true } : {}),
+    ...(supportsImageGen ? { supportsImageGen: true } : {}),
+    ...(supportsVideoGen ? { supportsVideoGen: true } : {}),
+  };
 }
 
 // ==================== 协议判定 ====================
@@ -83,25 +123,15 @@ export function effectiveProtocol(ctx: RelayContext, model = ''): ApiProviderTyp
   return base;
 }
 
-/** 构造端点 URL：优先使用覆盖端点，否则用默认路径 */
-function providerEndpointUrl(
+/** 构造端点请求（支持自定义端点覆盖，自动去重版本前缀并走 /proxy） */
+function providerEndpointRequest(
   ctx: RelayContext,
   overrideKey: 'imageGenerationEndpoint' | 'imageEditEndpoint',
   defaultPath: string,
-): string {
-  const base = ctx.baseUrl.replace(/\/$/, '');
+  extraHeaders?: Record<string, string>,
+): { url: string; headers: Record<string, string> } {
   const override = ctx[overrideKey]?.trim();
-  if (override) {
-    if (/^https?:\/\//i.test(override)) return override.replace(/\/$/, '');
-    return buildUrl(base, override);
-  }
-  // 智能拼接：如果 baseUrl 已含 /v1 等前缀且默认路径也以同前缀开头，去重
-  for (const prefix of ['/api/v3', '/v1beta', '/v1', '/v2']) {
-    if (base.endsWith(prefix) && defaultPath.startsWith(`${prefix}/`)) {
-      return buildUrl(base, defaultPath.slice(prefix.length));
-    }
-  }
-  return buildUrl(base, defaultPath);
+  return buildProviderRequest(ctx.baseUrl, override || defaultPath, extraHeaders);
 }
 
 // ==================== 异步任务轮询 ====================
@@ -120,11 +150,9 @@ function extractTaskId(data: Record<string, unknown>): string | null {
   return null;
 }
 
-/** 任务成功状态集合 */
 const SUCCESS_STATUSES = new Set([
   'success', 'succeed', 'succeeded', 'completed', 'complete', 'done', 'finished', 'ok', 'ready',
 ]);
-/** 任务失败状态集合 */
 const FAILURE_STATUSES = new Set([
   'failure', 'failed', 'fail', 'error', 'errored', 'canceled', 'cancelled', 'timeout', 'rejected', 'expired',
 ]);
@@ -143,38 +171,21 @@ async function waitForImageTask(
   taskId: string,
   opts: PollOptions = {},
 ): Promise<Record<string, unknown>> {
-  const base = ctx.baseUrl.replace(/\/$/, '');
   const isApimart = opts.isApimart ?? ctx.protocol === 'apimart';
+  const auth = openaiAuthHeaders(ctx);
 
-  // 构建轮询 URL：优先使用自定义端点覆盖
-  function buildTaskUrl(overridePath?: string): string {
-    if (overridePath) {
-      // 支持完整 URL 或相对路径
-      if (/^https?:\/\//i.test(overridePath)) {
-        return overridePath.replace('{task_id}', taskId).replace('{taskId}', taskId);
-      }
-      const path = overridePath.replace('{task_id}', taskId).replace('{taskId}', taskId);
-      return buildUrl(base, path.startsWith('/') ? path : `/${path}`);
+  const primaryPath = ctx.imageTaskEndpoint?.trim()
+    ? ctx.imageTaskEndpoint.trim().replace('{task_id}', taskId).replace('{taskId}', taskId)
+    : isApimart
+      ? `/v1/tasks/${taskId}`
+      : `/v1/images/tasks/${taskId}`;
+
+  const requests = [buildProviderRequest(ctx.baseUrl, primaryPath, auth)];
+  if (!isApimart) {
+    const fallbackReq = buildProviderRequest(ctx.baseUrl, `/v1/tasks/${taskId}`, auth);
+    if (fallbackReq.url !== requests[0].url) {
+      requests.push(fallbackReq);
     }
-    // 默认路径逻辑
-    const taskPath = isApimart
-      ? (base.endsWith('/v1') ? `/tasks/${taskId}` : `/v1/tasks/${taskId}`)
-      : (base.endsWith('/v1') ? `/images/tasks/${taskId}` : `/v1/images/tasks/${taskId}`);
-    return buildUrl(base, taskPath);
-  }
-
-  // 备用路径：如果主路径失败，尝试另一个常见路径
-  function getFallbackPath(): string | undefined {
-    if (isApimart) return undefined; // apimart 已经很明确
-    // 如果默认是 /v1/images/tasks，备用尝试 /v1/tasks
-    return base.endsWith('/v1') ? `/tasks/${taskId}` : `/v1/tasks/${taskId}`;
-  }
-
-  const taskUrls = [buildTaskUrl(ctx.imageTaskEndpoint)];
-  const fallbackPath = getFallbackPath();
-  // 即使自定义了端点，也追加备用路径以便主路径 404 时自动回退
-  if (fallbackPath) {
-    taskUrls.push(buildUrl(base, fallbackPath));
   }
 
   const timeout = opts.timeout ?? 1800;
@@ -186,48 +197,45 @@ async function waitForImageTask(
 
   while (Date.now() < deadline) {
     if (initialDelay > 0) {
-      await sleep(Math.min(initialDelay, (deadline - Date.now()) / 1000), opts.signal);
+      await sleepMs(Math.min(initialDelay * 1000, deadline - Date.now()), opts.signal);
       initialDelay = 0;
       if (Date.now() >= deadline) break;
     }
 
-    // 尝试所有 URL（主路径 + 备用路径），带重试
     let success = false;
-    for (const taskUrl of taskUrls) {
+    for (let i = 0; i < requests.length; i++) {
+      const targetReq = requests[i];
+      const isLast = i === requests.length - 1;
       let retries = 0;
       const maxRetries = 3;
       while (retries <= maxRetries) {
         try {
-          const res = await fetch(taskUrl, {
-            headers: proxyHeaders(ctx.baseUrl, { Authorization: `Bearer ${ctx.apiKey}` }),
+          const res = await fetch(targetReq.url, {
+            headers: targetReq.headers,
             signal: opts.signal,
           });
           if (!res.ok) {
-            // 404 时尝试备用路径，其他错误直接抛出
-            if (res.status === 404 && taskUrl !== taskUrls[taskUrls.length - 1]) {
-              lastError = `轮询 404: ${taskUrl}`;
-              break; // 尝试下一个 URL
+            if (res.status === 404 && !isLast) {
+              lastError = `轮询 404: ${targetReq.url}`;
+              break;
             }
             const err = await res.text();
-            throw new Error(`轮询任务状态失败 (${res.status}): ${err}`);
+            throw new Error(formatUpstreamError('轮询任务状态失败', res.status, err));
           }
-          lastPayload = await res.json();
+          lastPayload = (await res.json()) as Record<string, unknown>;
           success = true;
           break;
         } catch (e) {
           if (opts.signal?.aborted) throw abortError(opts.signal);
           const errMsg = e instanceof Error ? e.message : String(e);
-          // 如果是网络错误（Failed to fetch），且还没用完重试次数
           if (retries < maxRetries && (errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('Failed'))) {
             retries++;
-            await sleep(Math.min(2 ** retries, 10), opts.signal); // 指数退避：1s, 2s, 4s
+            await sleepMs(Math.min(2 ** retries, 10) * 1000, opts.signal);
             continue;
           }
-          // 最后一个 URL 且重试用完，抛出错误
-          if (taskUrl === taskUrls[taskUrls.length - 1]) {
-            throw new Error(`轮询任务失败: ${errMsg} (URL: ${taskUrl})`, { cause: e });
+          if (isLast) {
+            throw new Error(`轮询任务失败: ${errMsg}`, { cause: e });
           }
-          // 否则尝试下一个 URL
           lastError = errMsg;
           break;
         }
@@ -249,30 +257,10 @@ async function waitForImageTask(
       const reason = taskData.fail_reason || taskData.message || errorObj.message || lastPayload.message || '生图任务失败';
       throw new Error(`生图任务失败：${reason}`);
     }
-    await sleep(Math.min(interval, (deadline - Date.now()) / 1000), opts.signal);
+    await sleepMs(Math.min(interval * 1000, deadline - Date.now()), opts.signal);
   }
   const statusInfo = String(lastPayload?.status || lastPayload?.task_status || '未知');
   throw new Error(`生图任务超时（已等待 ${timeout} 秒），task_id=${taskId}，最后状态：${statusInfo}`);
-}
-
-function abortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  return new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function sleep(seconds: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', handleAbort);
-      resolve();
-    }, Math.max(0, seconds) * 1000);
-    const handleAbort = () => {
-      clearTimeout(timer);
-      reject(abortError(signal));
-    };
-    signal?.addEventListener('abort', handleAbort, { once: true });
-  });
 }
 
 /** 从单个对象中提取图片 URL（支持 b64_json / url / image_url 等字段） */
@@ -286,7 +274,6 @@ function extractImageUrlFromItem(item: Record<string, unknown>): string {
   return '';
 }
 
-/** 从数组提取图片（兼容对象数组与纯字符串数组） */
 function extractImagesFromArray(arr: unknown[]): GeneratedImage[] {
   const images: GeneratedImage[] = [];
   for (let i = 0; i < arr.length; i++) {
@@ -308,17 +295,14 @@ function extractImagesFromArray(arr: unknown[]): GeneratedImage[] {
   return images;
 }
 
-/** 递归搜索对象中可能包含图片的字段 */
 function extractImagesFromObject(obj: Record<string, unknown>, depth = 0): GeneratedImage[] {
   if (depth > 5) return [];
-  // 常见的图片数据字段名
   const arrayFields = ['data', 'images', 'image_urls', 'output', 'outputs', 'result', 'results', 'items', 'files', 'urls'];
   for (const key of arrayFields) {
     const val = obj[key];
     if (Array.isArray(val)) {
       const imgs = extractImagesFromArray(val);
       if (imgs.length > 0) return imgs;
-      // 数组元素可能是嵌套对象，递归进去
       for (const item of val) {
         if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
           const nested = extractImagesFromObject(item as Record<string, unknown>, depth + 1);
@@ -330,7 +314,6 @@ function extractImagesFromObject(obj: Record<string, unknown>, depth = 0): Gener
       if (nested.length > 0) return nested;
     }
   }
-  // 当前对象自身可能就是图片描述
   const directUrl = extractImageUrlFromItem(obj);
   if (directUrl) {
     return [{ id: `img-${Date.now()}-0`, url: directUrl, revisedPrompt: obj.revised_prompt as string | undefined }];
@@ -338,10 +321,32 @@ function extractImagesFromObject(obj: Record<string, unknown>, depth = 0): Gener
   return [];
 }
 
-/** 从响应中提取图片数据（同步或异步轮询结果） */
 function extractImageFromResponse(raw: Record<string, unknown>): GeneratedImage[] | null {
   const images = extractImagesFromObject(raw);
   return images.length > 0 ? images : null;
+}
+
+// ==================== SSE 流解析辅助 ====================
+
+function extractSseData(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.startsWith('data:')) return null;
+  return trimmed.slice(5).trim();
+}
+
+function extractGeminiCandidateText(json: Record<string, unknown>): string {
+  const candidates = json.candidates as Array<Record<string, unknown>> | undefined;
+  const content = candidates?.[0]?.content as Record<string, unknown> | undefined;
+  const parts = content?.parts as Array<Record<string, unknown>> | undefined;
+  if (!Array.isArray(parts)) return '';
+  let out = '';
+  for (const part of parts) {
+    if (part.thought === true) continue;
+    if (typeof part.text === 'string' && part.text) {
+      out += part.text;
+    }
+  }
+  return out;
 }
 
 // ==================== OpenAI 兼容适配器 ====================
@@ -349,20 +354,32 @@ const openaiAdapter: ApiAdapter = {
   providerType: 'openai',
 
   async *chatStream(ctx, model, messages, signal) {
-    const url = buildUrl(ctx.baseUrl, '/v1/chat/completions');
-    const res = await fetch(url, {
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      '/v1/chat/completions',
+      openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify({ model, messages, stream: true }),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`API 请求失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('API 请求失败', res.status, err));
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+      const json = (await res.json()) as Record<string, unknown>;
+      const choices = json.choices as Array<{ message?: { content?: string } }> | undefined;
+      const content = choices?.[0]?.message?.content;
+      if (typeof content === 'string' && content) {
+        yield content;
+        return;
+      }
     }
 
     const reader = res.body?.getReader();
@@ -370,6 +387,21 @@ const openaiAdapter: ApiAdapter = {
 
     const decoder = new TextDecoder();
     let buffer = '';
+
+    const parseLine = (line: string): { done: boolean; delta?: string } => {
+      const data = extractSseData(line);
+      if (data === null) return { done: false };
+      if (data === '[DONE]') return { done: true };
+      try {
+        const json = JSON.parse(data) as {
+          choices?: Array<{ delta?: { content?: string } }>;
+        };
+        const delta = json.choices?.[0]?.delta?.content;
+        return { done: false, delta: delta || undefined };
+      } catch {
+        return { done: false };
+      }
+    };
 
     try {
       while (true) {
@@ -379,15 +411,17 @@ const openaiAdapter: ApiAdapter = {
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') return;
-          try {
-            const json = JSON.parse(data);
-            const delta = json.choices?.[0]?.delta?.content;
-            if (delta) yield delta;
-          } catch { /* skip malformed */ }
+          const parsed = parseLine(line);
+          if (parsed.done) return;
+          if (parsed.delta) yield parsed.delta;
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) {
+          const parsed = parseLine(line);
+          if (parsed.done) return;
+          if (parsed.delta) yield parsed.delta;
         }
       }
     } finally {
@@ -409,7 +443,12 @@ const openaiAdapter: ApiAdapter = {
       }, signal);
     }
 
-    const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/v1/images/generations');
+    const req = providerEndpointRequest(
+      ctx,
+      'imageGenerationEndpoint',
+      '/v1/images/generations',
+      openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
     const family = inferImageModelFamily(params.model);
     const capabilities = getImageModelCapabilities(params.model, ctx.protocol);
     const body: Record<string, unknown> = {
@@ -424,26 +463,22 @@ const openaiAdapter: ApiAdapter = {
     if (params.quality) body.quality = params.quality;
     if (params.style && capabilities.supportsStyle) body.style = params.style;
 
-    const res = await fetch(genUrl, {
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify(body),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`图片生成失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('图片生成失败', res.status, err));
     }
 
-    const raw = await res.json() as Record<string, unknown>;
+    const raw = (await res.json()) as Record<string, unknown>;
     const images = extractImageFromResponse(raw);
     if (images && images.length > 0) return images;
 
-    // 异步协议：响应未含图片数据，尝试提取 task_id 并轮询
     const taskId = extractTaskId(raw);
     if (taskId) {
       const isApimart = ctx.protocol === 'apimart';
@@ -462,17 +497,24 @@ const openaiAdapter: ApiAdapter = {
   },
 
   async listModels(ctx) {
-    const url = buildUrl(ctx.baseUrl, '/v1/models');
-    const res = await fetch(url, {
-      headers: proxyHeaders(ctx.baseUrl, { Authorization: `Bearer ${ctx.apiKey}` }),
-    });
-    if (!res.ok) return getPresetModels('openai');
-    const json = await res.json();
-    return (json.data || []).map((m: { id: string }) => ({ id: m.id, name: m.id }));
+    const req = buildProviderRequest(ctx.baseUrl, '/v1/models', openaiAuthHeaders(ctx));
+    const res = await fetch(req.url, { headers: req.headers });
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(formatUpstreamError('拉取模型列表失败', res.status, err));
+    }
+    const json = (await res.json()) as { data?: Array<{ id: string }> };
+    return (json.data || [])
+      .filter((m) => m && typeof m.id === 'string' && m.id.trim())
+      .map((m) => inferModelInfo(m.id.trim()));
   },
 
   async generateVideo(ctx, params, signal) {
-    const url = buildUrl(ctx.baseUrl, '/v1/videos');
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      '/v1/videos',
+      openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
     const body: Record<string, unknown> = {
       model: params.model,
       prompt: params.prompt,
@@ -494,59 +536,66 @@ const openaiAdapter: ApiAdapter = {
       };
     }
 
-    const res = await fetch(url, {
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify(body),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`视频生成任务创建失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('视频生成任务创建失败', res.status, err));
     }
 
     return (await res.json()) as VideoTaskResponse;
   },
 
   async getVideoResult(ctx, taskId) {
-    const url = buildUrl(ctx.baseUrl, `/v1/videos/${taskId}?_t=${Date.now()}`);
-    const res = await fetch(url, {
-      headers: proxyHeaders(ctx.baseUrl, {
-        Authorization: `Bearer ${ctx.apiKey}`,
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      `/v1/videos/${encodeURIComponent(taskId)}?_t=${Date.now()}`,
+      openaiAuthHeaders(ctx, {
         'Cache-Control': 'no-cache, no-store',
         Pragma: 'no-cache',
       }),
-    });
+    );
+    const res = await fetch(req.url, { headers: req.headers });
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`获取视频结果失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('获取视频结果失败', res.status, err));
     }
     return (await res.json()) as VideoTaskResponse;
   },
 
   async getVideoContent(ctx, taskId) {
-    const contentUrl = buildUrl(ctx.baseUrl, `/v1/videos/${taskId}`);
-    const res = await fetch(contentUrl, {
-      headers: proxyHeaders(ctx.baseUrl, { Authorization: `Bearer ${ctx.apiKey}` }),
-    });
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      `/v1/videos/${encodeURIComponent(taskId)}`,
+      openaiAuthHeaders(ctx),
+    );
+    const res = await fetch(req.url, { headers: req.headers });
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`获取视频内容失败 (${res.status}): ${errText}`);
+      throw new Error(formatUpstreamError('获取视频内容失败', res.status, errText));
     }
     const contentType = res.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
-      const json = await res.json();
+      const json = (await res.json()) as Record<string, unknown>;
       const status = json.status as string | undefined;
       if (status && status !== 'completed' && status !== 'succeeded' && status !== 'done') {
-        return null as unknown as string;
+        return '';
       }
-      const url = json.url || json.video_url || json.download_url
-        || json.data?.url || json.result?.url
-        || json.task_result?.videos?.[0]?.url;
+      const dataObj = json.data as { url?: string } | undefined;
+      const resultObj = json.result as { url?: string } | undefined;
+      const taskResult = json.task_result as { videos?: Array<{ url?: string }> } | undefined;
+      const url =
+        (json.url as string | undefined) ||
+        (json.video_url as string | undefined) ||
+        (json.download_url as string | undefined) ||
+        dataObj?.url ||
+        resultObj?.url ||
+        taskResult?.videos?.[0]?.url;
       if (url) return url;
       throw new Error('视频内容响应中未找到 URL');
     }
@@ -556,43 +605,108 @@ const openaiAdapter: ApiAdapter = {
 };
 
 // ==================== Gemini 适配器 ====================
+
+async function buildGeminiPartFromImageUrl(url: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  if (url.startsWith('data:')) {
+    const commaIdx = url.indexOf(',');
+    const header = commaIdx >= 0 ? url.slice(0, commaIdx) : '';
+    const data = commaIdx >= 0 ? url.slice(commaIdx + 1) : '';
+    const mimeMatch = header.match(/^data:([^;]+)/i);
+    const mimeType = mimeMatch?.[1] || 'image/png';
+    return { inlineData: { mimeType, data } };
+  }
+  if (/^https?:\/\//i.test(url)) {
+    const inlineData = await fetchUrlAsInlineData(url, signal);
+    return { inlineData };
+  }
+  return { text: '' };
+}
+
 const geminiAdapter: ApiAdapter = {
   providerType: 'gemini',
 
   async *chatStream(ctx, model, messages, signal) {
     const modelName = model.startsWith('models/') ? model.slice(7) : model;
-    const url = providerEndpointUrl(ctx, 'imageGenerationEndpoint', `/v1beta/models/${encodeURIComponent(modelName)}:streamGenerateContent`);
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      `/v1beta/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`,
+      geminiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
 
-    const contents = messages.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: Array.isArray(m.content)
-        ? m.content.map((c) => {
-            if (c.type === 'text') return { text: c.text };
-            if (c.type === 'image_url') return { inlineData: { mimeType: 'image/png', data: c.image_url.url.split(',')[1] || '' } };
-            return { text: '' };
-          })
-        : [{ text: '' }],
-    }));
+    const systemTexts: string[] = [];
+    const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
 
-    const res = await fetch(url, {
+    for (const m of messages) {
+      if (m.role === 'system') {
+        const text = Array.isArray(m.content)
+          ? m.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n')
+          : '';
+        if (text) systemTexts.push(text);
+        continue;
+      }
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (Array.isArray(m.content)) {
+        for (const c of m.content) {
+          if (c.type === 'text') {
+            parts.push({ text: c.text });
+          } else if (c.type === 'image_url' && c.image_url?.url) {
+            parts.push(await buildGeminiPartFromImageUrl(c.image_url.url, signal));
+          }
+        }
+      }
+      if (parts.length === 0) parts.push({ text: '' });
+      contents.push({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      });
+    }
+
+    const payload: Record<string, unknown> = { contents };
+    if (systemTexts.length > 0) {
+      payload.systemInstruction = { parts: [{ text: systemTexts.join('\n\n') }] };
+    }
+
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
-      body: JSON.stringify({ contents }),
+      headers: req.headers,
+      body: JSON.stringify(payload),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`Gemini API 请求失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('Gemini API 请求失败', res.status, err));
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+      const raw = (await res.json()) as Record<string, unknown> | Array<Record<string, unknown>>;
+      const items = Array.isArray(raw) ? raw : [raw];
+      for (const item of items) {
+        const text = extractGeminiCandidateText(item);
+        if (text) yield text;
+      }
+      return;
     }
 
     const reader = res.body?.getReader();
     if (!reader) throw new Error('无法读取响应流');
     const decoder = new TextDecoder();
     let buffer = '';
+
+    const parseLine = (line: string): { done: boolean; text?: string } => {
+      const data = extractSseData(line);
+      if (data === null) return { done: false };
+      if (data === '[DONE]') return { done: true };
+      try {
+        const json = JSON.parse(data) as Record<string, unknown>;
+        const text = extractGeminiCandidateText(json);
+        return { done: false, text: text || undefined };
+      } catch {
+        return { done: false };
+      }
+    };
 
     try {
       while (true) {
@@ -602,15 +716,17 @@ const geminiAdapter: ApiAdapter = {
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') return;
-          try {
-            const json = JSON.parse(data);
-            const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (text) yield text;
-          } catch { /* skip malformed */ }
+          const parsed = parseLine(line);
+          if (parsed.done) return;
+          if (parsed.text) yield parsed.text;
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) {
+          const parsed = parseLine(line);
+          if (parsed.done) return;
+          if (parsed.text) yield parsed.text;
         }
       }
     } finally {
@@ -620,19 +736,19 @@ const geminiAdapter: ApiAdapter = {
 
   async generateImage(ctx, params, signal) {
     const modelName = params.model.startsWith('models/') ? params.model.slice(7) : params.model;
-    const endpoint = providerEndpointUrl(ctx, 'imageGenerationEndpoint', `/v1beta/models/${encodeURIComponent(modelName)}:generateContent`);
+    const override = ctx.imageGenerationEndpoint?.trim();
+    const resolvedOverride = override
+      ? override.replace('{model}', encodeURIComponent(modelName))
+      : undefined;
+    const req = buildProviderRequest(
+      ctx.baseUrl,
+      resolvedOverride || `/v1beta/models/${encodeURIComponent(modelName)}:generateContent`,
+      geminiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
 
     const parts: unknown[] = [{ text: params.prompt }];
     if (params.referenceImage) {
-      const ref = params.referenceImage;
-      if (ref.startsWith('data:image/')) {
-        const [header, encoded] = ref.split(';base64,');
-        const mimeType = header.replace('data:', '') || 'image/png';
-        parts.push({ inlineData: { mimeType, data: encoded } });
-      } else if (ref.startsWith('http')) {
-        const inlineData = await fetchUrlAsInlineData(ref, signal);
-        parts.push({ inlineData });
-      }
+      parts.push(await buildGeminiPartFromImageUrl(params.referenceImage, signal));
     }
 
     const imageConfig = getGeminiImageConfig(params.size);
@@ -647,40 +763,43 @@ const geminiAdapter: ApiAdapter = {
       },
     };
 
-    const res = await fetch(endpoint, {
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify(body),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`Gemini 图片生成失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('Gemini 图片生成失败', res.status, err));
     }
 
-    const raw = await res.json() as Record<string, unknown>;
-    return extractGeminiImages(raw);
+    const raw = (await res.json()) as Record<string, unknown>;
+    const images = extractGeminiImages(raw);
+    if (images.length === 0) {
+      const textHint = extractGeminiCandidateText(raw);
+      throw new Error(textHint ? `模型未返回图片：${textHint.slice(0, 160)}` : 'Gemini 未返回图片数据');
+    }
+    return images;
   },
 
   async listModels(ctx) {
-    const url = buildUrl(ctx.baseUrl, '/v1beta/models');
-    try {
-      const res = await fetch(url, {
-        headers: proxyHeaders(ctx.baseUrl, { Authorization: `Bearer ${ctx.apiKey}` }),
-      });
-      if (!res.ok) return getPresetModels('gemini');
-      const json = await res.json();
-      const models = (json.models || []) as Record<string, unknown>[];
-      return models
-        .filter((m) => String(m.supportedGenerationMethods || '').includes('generateContent'))
-        .map((m) => ({ id: String(m.name || '').replace('models/', ''), name: String(m.displayName || m.name || '').replace('models/', '') }));
-    } catch {
-      return getPresetModels('gemini');
+    const req = buildProviderRequest(ctx.baseUrl, '/v1beta/models', geminiAuthHeaders(ctx));
+    const res = await fetch(req.url, { headers: req.headers });
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(formatUpstreamError('拉取 Gemini 模型列表失败', res.status, err));
     }
+    const json = (await res.json()) as { models?: Array<Record<string, unknown>> };
+    const models = json.models || [];
+    return models
+      .filter((m) => String(m.supportedGenerationMethods || '').includes('generateContent'))
+      .map((m) => {
+        const id = String(m.name || '').replace(/^models\//, '');
+        const displayName = String(m.displayName || id).replace(/^models\//, '');
+        return inferModelInfo(id, displayName);
+      });
   },
 
   async generateVideo(ctx, params, signal) {
@@ -694,11 +813,9 @@ const geminiAdapter: ApiAdapter = {
   },
 };
 
-/** 将 http(s) URL 的图片下载并转为 Gemini inlineData（base64） */
+/** 将 http(s) URL 的图片通过代理下载并转为 Gemini inlineData（base64） */
 async function fetchUrlAsInlineData(url: string, signal?: AbortSignal): Promise<{ mimeType: string; data: string }> {
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(`下载参考图失败 (${res.status})`);
-  const blob = await res.blob();
+  const blob = await fetchMediaBlob(url, signal);
   const mimeType = blob.type || 'image/png';
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
@@ -718,21 +835,21 @@ function extractGeminiImages(raw: Record<string, unknown>): GeneratedImage[] {
     const content = candidate.content as Record<string, unknown> | undefined;
     const parts = content?.parts as Record<string, unknown>[] | undefined;
     if (!Array.isArray(parts)) continue;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const inlineData = part.inlineData as Record<string, unknown> | undefined;
+    for (const part of parts) {
+      const inlineData = (part.inlineData ?? part.inline_data) as Record<string, unknown> | undefined;
       if (inlineData?.data) {
-        const mimeType = String(inlineData.mimeType || 'image/png');
+        const mimeType = String(inlineData.mimeType || inlineData.mime_type || 'image/png');
         images.push({
           id: `img-${Date.now()}-${images.length}`,
           url: `data:${mimeType};base64,${inlineData.data}`,
         });
       }
-      const fileData = part.fileData as Record<string, unknown> | undefined;
-      if (fileData?.fileUri) {
+      const fileData = (part.fileData ?? part.file_data) as Record<string, unknown> | undefined;
+      const fileUri = fileData?.fileUri ?? fileData?.file_uri;
+      if (fileUri) {
         images.push({
           id: `img-${Date.now()}-${images.length}`,
-          url: String(fileData.fileUri),
+          url: String(fileUri),
         });
       }
     }
@@ -749,8 +866,14 @@ const apimartAdapter: ApiAdapter = {
   },
 
   async generateImage(ctx, params, signal) {
-    const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/v1/images/generations');
+    const req = providerEndpointRequest(
+      ctx,
+      'imageGenerationEndpoint',
+      '/v1/images/generations',
+      openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
     const family = inferImageModelFamily(params.model);
+    const capabilities = getImageModelCapabilities(params.model, ctx.protocol);
     const body: Record<string, unknown> = {
       model: params.model,
       prompt: params.prompt,
@@ -761,30 +884,27 @@ const apimartAdapter: ApiAdapter = {
       body.response_format = params.response_format || 'b64_json';
     }
     if (params.quality) body.quality = params.quality;
+    if (params.style && capabilities.supportsStyle) body.style = params.style;
     if (params.referenceImage) {
       body.image_urls = [params.referenceImage];
     }
 
-    const res = await fetch(genUrl, {
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify(body),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`APIMart 图片生成失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('APIMart 图片生成失败', res.status, err));
     }
 
-    const raw = await res.json() as Record<string, unknown>;
+    const raw = (await res.json()) as Record<string, unknown>;
     const images = extractImageFromResponse(raw);
     if (images && images.length > 0) return images;
 
-    // APIMart 异步协议：轮询 /v1/tasks/{task_id}
     const taskId = extractTaskId(raw);
     if (taskId) {
       const taskResult = await waitForImageTask(ctx, taskId, {
@@ -836,8 +956,12 @@ const volcengineAdapter: ApiAdapter = {
         response_format: params.response_format,
       }, signal);
     }
-    // 火山方舟图片生成走 /api/v3/images/generations
-    const genUrl = providerEndpointUrl(ctx, 'imageGenerationEndpoint', '/api/v3/images/generations');
+    const req = providerEndpointRequest(
+      ctx,
+      'imageGenerationEndpoint',
+      '/api/v3/images/generations',
+      openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+    );
     const body: Record<string, unknown> = {
       model: params.model,
       prompt: params.prompt,
@@ -845,26 +969,22 @@ const volcengineAdapter: ApiAdapter = {
       response_format: params.response_format || 'url',
     };
 
-    const res = await fetch(genUrl, {
+    const res = await fetch(req.url, {
       method: 'POST',
-      headers: proxyHeaders(ctx.baseUrl, {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ctx.apiKey}`,
-      }),
+      headers: req.headers,
       body: JSON.stringify(body),
       signal,
     });
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`火山方舟图片生成失败 (${res.status}): ${err}`);
+      throw new Error(formatUpstreamError('火山方舟图片生成失败', res.status, err));
     }
 
-    const raw = await res.json() as Record<string, unknown>;
+    const raw = (await res.json()) as Record<string, unknown>;
     const images = extractImageFromResponse(raw);
     if (images && images.length > 0) return images;
 
-    // 异步协议：轮询任务
     const taskId = extractTaskId(raw);
     if (taskId) {
       const taskResult = await waitForImageTask(ctx, taskId, { isApimart: false, signal });
@@ -886,22 +1006,19 @@ const volcengineAdapter: ApiAdapter = {
     return openaiAdapter.getVideoContent(ctx, taskId);
   },
   async listModels(ctx) {
-    try {
-      return await openaiAdapter.listModels(ctx);
-    } catch {
-      return getPresetModels('volcengine');
-    }
+    return openaiAdapter.listModels(ctx);
   },
 };
 
 // ==================== 预设模型 ====================
 function getPresetModels(provider: ApiProviderType): ModelInfo[] {
-  if (provider === 'openai') {
+  if (provider === 'openai' || provider === 'apimart') {
     return [
       { id: 'gpt-4o', name: 'GPT-4o', supportsVision: true },
       { id: 'gpt-4o-mini', name: 'GPT-4o Mini', supportsVision: true },
       { id: 'gpt-4-turbo', name: 'GPT-4 Turbo', supportsVision: true },
       { id: 'dall-e-3', name: 'DALL·E 3', supportsImageGen: true },
+      { id: 'gpt-image-1', name: 'GPT Image 1', supportsVision: true, supportsImageGen: true },
       { id: 'gpt-4o-image', name: 'GPT-4o Image', supportsVision: true, supportsImageGen: true },
       { id: 'agnes-video-v2.0', name: 'Agnes Video V2.0', supportsVideoGen: true },
     ];
@@ -924,34 +1041,18 @@ function getPresetModels(provider: ApiProviderType): ModelInfo[] {
 
 // ==================== 图生图 ====================
 
-/** 将 data URL 或 http(s) URL 转为 Blob；URL 形式会先 fetch 下载 */
 async function toBlob(imageSource: string, signal?: AbortSignal): Promise<{ blob: Blob; filename: string }> {
   if (imageSource.startsWith('data:')) {
-    return base64ToBlob(imageSource);
+    const { blob, ext } = dataUrlToBlob(imageSource);
+    return { blob, filename: `image.${ext}` };
   }
-  if (/^https?:\/\//i.test(imageSource)) {
-    const res = await fetch(imageSource, { signal });
-    if (!res.ok) throw new Error(`下载参考图失败 (${res.status})`);
-    const blob = await res.blob();
+  if (/^https?:\/\//i.test(imageSource) || imageSource.startsWith('blob:')) {
+    const blob = await fetchMediaBlob(imageSource, signal);
     const mime = blob.type || 'image/png';
     const ext = mime.split('/')[1]?.split(';')[0] || 'png';
     return { blob, filename: `image.${ext}` };
   }
   throw new Error('不支持的参考图格式（需要 data URL 或 http(s) URL）');
-}
-
-function base64ToBlob(base64DataUrl: string): { blob: Blob; filename: string } {
-  const parts = base64DataUrl.split(',');
-  const mimeMatch = parts[0].match(/:(.*?);/);
-  const mime = mimeMatch?.[1] || 'image/png';
-  const ext = mime.split('/')[1] || 'png';
-  const b64 = parts[1] || parts[0];
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return { blob: new Blob([bytes], { type: mime }), filename: `image.${ext}` };
 }
 
 async function generateImageWithReference(
@@ -1012,7 +1113,12 @@ async function generateImageViaEdits(
   },
   signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
-  const url = providerEndpointUrl(ctx, 'imageEditEndpoint', '/v1/images/edits');
+  const req = providerEndpointRequest(
+    ctx,
+    'imageEditEndpoint',
+    '/v1/images/edits',
+    openaiAuthHeaders(ctx),
+  );
   const { blob, filename } = await toBlob(params.referenceImage, signal);
 
   const formData = new FormData();
@@ -1029,25 +1135,22 @@ async function generateImageViaEdits(
     formData.append('response_format', params.response_format || 'b64_json');
   }
 
-  const res = await fetch(url, {
+  const res = await fetch(req.url, {
     method: 'POST',
-    headers: proxyHeaders(ctx.baseUrl, {
-      Authorization: `Bearer ${ctx.apiKey}`,
-    }),
+    headers: req.headers,
     body: formData,
     signal,
   });
 
   if (!res.ok) {
     const err = await res.text();
-    throw new Error(`图片编辑失败 (${res.status}): ${err}`);
+    throw new Error(formatUpstreamError('图片编辑失败', res.status, err));
   }
 
-  const raw = await res.json() as Record<string, unknown>;
+  const raw = (await res.json()) as Record<string, unknown>;
   const images = extractImageFromResponse(raw);
   if (images && images.length > 0) return images;
 
-  // 异步协议
   const taskId = extractTaskId(raw);
   if (taskId) {
     const taskResult = await waitForImageTask(ctx, taskId, { signal });
@@ -1063,7 +1166,11 @@ async function generateImageViaChat(
   params: { model: string; prompt: string; referenceImage: string },
   signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
-  const url = buildUrl(ctx.baseUrl, '/v1/chat/completions');
+  const req = buildProviderRequest(
+    ctx.baseUrl,
+    '/v1/chat/completions',
+    openaiAuthHeaders(ctx, { 'Content-Type': 'application/json' }),
+  );
   const messages = [
     {
       role: 'user',
@@ -1074,26 +1181,27 @@ async function generateImageViaChat(
     },
   ];
 
-  const res = await fetch(url, {
+  const res = await fetch(req.url, {
     method: 'POST',
-    headers: proxyHeaders(ctx.baseUrl, {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${ctx.apiKey}`,
-    }),
+    headers: req.headers,
     body: JSON.stringify({ model: params.model, messages }),
     signal,
   });
 
   if (!res.ok) {
     const err = await res.text();
-    throw new Error(`图片生成失败 (${res.status}): ${err}`);
+    throw new Error(formatUpstreamError('图片生成失败', res.status, err));
   }
 
-  const json = await res.json();
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: ChatMessageContent } }>;
+  };
   const message = json.choices?.[0]?.message;
   if (!message) throw new Error('无响应内容');
 
-  return extractImagesFromChatResponse(message);
+  const images = extractImagesFromChatResponse(message);
+  if (images.length === 0) throw new Error('对话响应中未包含图片');
+  return images;
 }
 
 type ChatMessageContent = string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
@@ -1133,6 +1241,26 @@ function extractImagesFromChatResponse(message: { content?: ChatMessageContent }
   }
 
   return images;
+}
+
+// ==================== 连接测试 ====================
+
+export async function testRelayConnection(ctx: RelayContext): Promise<
+  | { ok: true; models: ModelInfo[]; latencyMs: number }
+  | { ok: false; error: string; latencyMs: number }
+> {
+  const startedAt = Date.now();
+  try {
+    const adapter = getAdapter(ctx.protocol);
+    const models = await adapter.listModels(ctx);
+    return { ok: true, models, latencyMs: Date.now() - startedAt };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '连接测试失败',
+      latencyMs: Date.now() - startedAt,
+    };
+  }
 }
 
 // ==================== 适配器注册表 ====================

@@ -5,13 +5,23 @@
  *   npm run build
  *   npm run server
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 
 import { handleProxyRequest, isProxyRequest } from './proxy.mjs';
+
+const gzipAsync = promisify(zlib.gzip);
+const brotliAsync = promisify(zlib.brotliCompress);
+const COMPRESS_MIN_BYTES = 1024;
+const COMPRESSIBLE_EXTS = new Set([
+  '.html', '.js', '.mjs', '.css', '.json', '.svg', '.map',
+]);
 
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const MODULE_DIR = path.dirname(MODULE_PATH);
@@ -43,7 +53,7 @@ const SECURITY_HEADERS = {
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: http: https:",
-    "media-src 'self' blob: http: https:",
+    "media-src 'self' data: blob: http: https:",
     "connect-src 'self'",
     "font-src 'self' data:",
     "object-src 'none'",
@@ -136,6 +146,30 @@ async function readStaticFile(requestUrl, distDir) {
   }
 }
 
+function selectEncoding(acceptEncodingHeader, ext, byteLength) {
+  if (byteLength < COMPRESS_MIN_BYTES || !COMPRESSIBLE_EXTS.has(ext)) return null;
+  const accept = String(acceptEncodingHeader || '').toLowerCase();
+  if (/\bbr\b/.test(accept)) return 'br';
+  if (/\bgzip\b/.test(accept)) return 'gzip';
+  return null;
+}
+
+function makeEtag(data, encoding) {
+  const hash = crypto.createHash('sha256').update(data).digest('base64url').slice(0, 16);
+  return encoding ? `W/"${hash}-${encoding}"` : `"${hash}"`;
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch) return false;
+  const target = etag.replace(/^W\//, '');
+  return String(ifNoneMatch)
+    .split(',')
+    .some((candidate) => {
+      const trimmed = candidate.trim();
+      return trimmed === '*' || trimmed.replace(/^W\//, '') === target;
+    });
+}
+
 async function serveStatic(req, res, distDir) {
   const method = String(req.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') {
@@ -160,11 +194,37 @@ async function serveStatic(req, res, distDir) {
   }
 
   const ext = path.extname(file.filePath).toLowerCase();
+  const encoding = selectEncoding(req.headers?.['accept-encoding'], ext, file.data.length);
+  const etag = makeEtag(file.data, encoding);
+  const cacheControl = cacheControlFor(file.relativePath);
+
+  if (COMPRESSIBLE_EXTS.has(ext)) {
+    res.setHeader('Vary', 'Accept-Encoding');
+  }
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', cacheControl);
+
+  if (etagMatches(req.headers?.['if-none-match'], etag)) {
+    res.statusCode = 304;
+    res.end();
+    return;
+  }
+
+  let body = file.data;
+  if (encoding === 'br') {
+    body = await brotliAsync(file.data, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    res.setHeader('Content-Encoding', 'br');
+  } else if (encoding === 'gzip') {
+    body = await gzipAsync(file.data, { level: 6 });
+    res.setHeader('Content-Encoding', 'gzip');
+  }
+
   res.statusCode = 200;
   res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
-  res.setHeader('Content-Length', String(file.data.length));
-  res.setHeader('Cache-Control', cacheControlFor(file.relativePath));
-  res.end(method === 'HEAD' ? undefined : file.data);
+  res.setHeader('Content-Length', String(body.length));
+  res.end(method === 'HEAD' ? undefined : body);
 }
 
 /** Create an unbound application server so callers and tests choose the port. */
@@ -217,4 +277,12 @@ export function startServer(options = {}) {
 
 const isMainModule = process.argv[1]
   && path.resolve(process.argv[1]).toLowerCase() === MODULE_PATH.toLowerCase();
-if (isMainModule) startServer();
+if (isMainModule) {
+  const server = startServer();
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}

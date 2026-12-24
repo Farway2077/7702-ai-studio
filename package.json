@@ -1,20 +1,28 @@
 {
   "name": "7702-ai-studio",
+  "description": "7702 Studio — 桌面端多模型 AI 无限画布创作工作台",
+  "author": "7702 Studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
+  "main": "electron/main.mjs",
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
   },
   "scripts": {
     "dev": "vite",
+    "dev:desktop-renderer": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "test": "node --test test/*.test.mjs && vitest run src",
     "check": "npm test && npm run lint && npm run build",
     "preview": "vite preview",
     "server": "node server.mjs",
-    "start": "npm run build && npm run server"
+    "start": "npm run build && npm run server",
+    "desktop:dev": "node electron/dev.mjs",
+    "desktop:start": "npm run build && electron .",
+    "desktop:pack": "npm run build && electron-builder --config electron-builder.json --dir",
+    "desktop:build": "npm run build && electron-builder --config electron-builder.json"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.0",
@@ -29,6 +37,9 @@
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
+    "concurrently": "^10.1.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "eslint": "^10.3.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.2",
@@ -36,6 +47,7 @@
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.59.2",
     "vite": "^8.0.12",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "wait-on": "^9.5.1"
   }
 }

@@ -1,0 +1,42 @@
+{
+  "appId": "com.studio7702.canvas",
+  "productName": "7702 Studio",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "server.mjs",
+    "proxy.mjs",
+    "package.json",
+    "build/icon.png",
+    "public/favicon.svg"
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "build/icon.png"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true
+  },
+  "mac": {
+    "category": "public.app-category.graphics-design",
+    "target": ["dmg", "zip"]
+  },
+  "linux": {
+    "target": ["AppImage"]
+  }
+}

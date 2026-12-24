@@ -1,8 +1,13 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { useUIStore } from './store/uiStore';
-import ModeSelect from './components/home/ModeSelect';
+import { useAgentStore } from './store/agentStore';
+import { ensureInitialCanvas, hydrateCanvasesFromDesktop } from './store/canvasStore';
+import { hydrateAppPreferencesFromDesktop, useAppPreferencesStore } from './store/appPreferencesStore';
+import ErrorBoundary from './components/common/ErrorBoundary';
+import ToastContainer from './components/common/ToastContainer';
 
 const MainLayout = lazy(() => import('./components/layout/MainLayout'));
+const SettingsModal = lazy(() => import('./components/settings/SettingsModal'));
 
 function WorkspaceFallback() {
   return (
@@ -12,18 +17,50 @@ function WorkspaceFallback() {
       role="status"
       aria-live="polite"
     >
-      正在加载工作区…
+      正在加载 7702 Studio…
     </div>
   );
 }
 
 export default function App() {
-  const appMode = useUIStore((s) => s.appMode);
+  const settingsOpen = useUIStore((s) => s.settingsOpen);
+  const closeSettings = useUIStore((s) => s.closeSettings);
 
-  if (appMode === 'home') return <ModeSelect />;
+  useEffect(() => {
+    void Promise.all([
+      hydrateAppPreferencesFromDesktop(),
+      hydrateCanvasesFromDesktop(),
+    ]).then(() => {
+      ensureInitialCanvas();
+      const prefs = useAppPreferencesStore.getState().prefs;
+      useAgentStore.getState().setPanelOpen(prefs.openAgentByDefault);
+      if (prefs.startPage === 'agent') {
+        useUIStore.getState().enterAgent();
+      }
+    });
+  }, []);
+
   return (
-    <Suspense fallback={<WorkspaceFallback />}>
-      <MainLayout />
-    </Suspense>
+    <ErrorBoundary>
+      <Suspense fallback={<WorkspaceFallback />}>
+        <MainLayout />
+      </Suspense>
+
+      {settingsOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center" role="status">
+              <span className="surface-elevated rounded-[var(--radius-md)] px-4 py-3 text-sm text-secondary">
+                正在加载设置…
+              </span>
+            </div>
+          }
+        >
+          <SettingsModal open onClose={closeSettings} />
+        </Suspense>
+      )}
+
+      <ToastContainer />
+    </ErrorBoundary>
   );
 }

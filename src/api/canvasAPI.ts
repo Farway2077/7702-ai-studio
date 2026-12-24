@@ -1,8 +1,5 @@
 /**
- * Canvas API 层 —— 仿照 D:\Infinite-Canvas 参考项目的 API 调用风格
- *
- * 提供统一的任务创建、轮询、错误处理、日志记录等能力。
- * 内部通过现有 adapter 调用实际 API，对外暴露参考项目风格的接口。
+ * Canvas API 层 — 提供统一的画布图片生成任务调度与生成日志记录
  */
 import { getAdapterForModel, toRelayContext } from './adapters';
 import type {
@@ -12,62 +9,11 @@ import type {
   ImageQuality,
   ImageStyle,
   GeneratedImage,
-  VideoGenParams,
-  VideoTaskResponse,
 } from '../types';
+import { abortError, isAbortError } from '../utils/async';
+import { genId } from '../utils/id';
 
-// ==================== 错误处理（仿照参考项目）====================
-
-export function apiErrorMessage(data: unknown, fallback = '请求失败'): string {
-  if (!data) return fallback;
-  if (typeof data === 'string') return data || fallback;
-
-  const record = data as Record<string, unknown>;
-  const detail = record.detail ?? record.error ?? record.message;
-
-  if (typeof detail === 'string') return detail || fallback;
-
-  if (Array.isArray(detail)) {
-    const messages = detail
-      .map((item) => {
-        if (typeof item === 'string') return item;
-        const loc = Array.isArray(item?.loc)
-          ? item.loc.filter((x: unknown) => x !== 'body').join('.')
-          : '';
-        const msg = item?.msg || item?.message || JSON.stringify(item);
-        return loc ? `${loc}: ${msg}` : msg;
-      })
-      .filter(Boolean);
-    return messages.join('\n') || fallback;
-  }
-
-  if (detail && typeof detail === 'object') {
-    const d = detail as Record<string, unknown>;
-    return (d.message as string) || (d.msg as string) || JSON.stringify(detail);
-  }
-
-  try {
-    return JSON.stringify(data);
-  } catch {
-    return fallback;
-  }
-}
-
-export async function responseErrorMessage(response: Response, fallback = '请求失败'): Promise<string> {
-  try {
-    const data = await response.clone().json();
-    return apiErrorMessage(data, fallback);
-  } catch {
-    try {
-      const text = await response.text();
-      return text || fallback;
-    } catch {
-      return fallback;
-    }
-  }
-}
-
-// ==================== 任务状态管理（前端模拟后端任务）====================
+// ==================== 任务状态管理 ====================
 
 export type TaskStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'canceled';
 
@@ -79,49 +25,23 @@ export interface CanvasImageTask {
   startedAt: number;
 }
 
-const taskStore = new Map<string, CanvasImageTask>();
-const activePolls = new Set<string>();
-
-function abortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  return new DOMException('The operation was aborted.', 'AbortError');
+interface InternalImageTask extends CanvasImageTask {
+  promise: Promise<{ images: GeneratedImage[] }>;
 }
 
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError';
-}
+const taskStore = new Map<string, InternalImageTask>();
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', handleAbort);
-      resolve();
-    }, ms);
-    const handleAbort = () => {
-      clearTimeout(timer);
-      reject(abortError(signal));
-    };
-    signal?.addEventListener('abort', handleAbort, { once: true });
-  });
-}
-
-function genTaskId(): string {
-  return `task_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-/** 清理过期的任务（保留 10 分钟） */
+/** 清理超过 10 分钟的已完成任务 */
 function pruneTasks(): void {
   const now = Date.now();
   for (const [id, task] of taskStore) {
-    if (now - task.startedAt > 600_000) {
+    if (now - task.startedAt > 600_000 && task.status !== 'pending' && task.status !== 'running') {
       taskStore.delete(id);
-      activePolls.delete(id);
     }
   }
 }
 
-// ==================== 图片生成任务（仿照参考项目 createCanvasImageTask / pollCanvasImageTask）====================
+// ==================== 图片生成任务 ====================
 
 export interface ImageTaskPayload {
   prompt: string;
@@ -135,8 +55,7 @@ export interface ImageTaskPayload {
 }
 
 /**
- * 创建图片生成任务（仿照参考项目 createCanvasImageTask）
- * 立即返回 task_id，异步在后台执行生图
+ * 创建图片生成任务，直接基于 Promise 结算（不再使用人工 1.8s 轮询延迟）
  */
 export async function createCanvasImageTask(
   payload: ImageTaskPayload,
@@ -144,16 +63,17 @@ export async function createCanvasImageTask(
   signal?: AbortSignal,
 ): Promise<CanvasImageTask> {
   pruneTasks();
-  const taskId = genTaskId();
-  const task: CanvasImageTask = {
+  const taskId = genId('task');
+  const startedAt = Date.now();
+
+  const task: InternalImageTask = {
     task_id: taskId,
     status: 'pending',
-    startedAt: Date.now(),
+    startedAt,
+    promise: Promise.resolve({ images: [] }),
   };
-  taskStore.set(taskId, task);
 
-  // 异步执行生图（不阻塞返回）
-  (async () => {
+  task.promise = (async () => {
     try {
       task.status = 'running';
       const ctx = toRelayContext(relay);
@@ -172,94 +92,58 @@ export async function createCanvasImageTask(
 
       task.status = 'succeeded';
       task.result = { images };
+      return task.result;
     } catch (e) {
-      task.status = isAbortError(e) || signal?.aborted ? 'canceled' : 'failed';
-      task.error = task.status === 'canceled'
-        ? '已停止生成'
-        : e instanceof Error ? e.message : '图片生成失败';
+      if (isAbortError(e) || signal?.aborted) {
+        task.status = 'canceled';
+        task.error = '已停止生成';
+        throw abortError(signal);
+      }
+      task.status = 'failed';
+      task.error = e instanceof Error ? e.message : '图片生成失败';
+      throw new Error(task.error, { cause: e });
     }
   })();
 
-  return { ...task };
+  // 防止未 await 时产生 unhandled rejection
+  task.promise.catch(() => {});
+  taskStore.set(taskId, task);
+
+  return {
+    task_id: task.task_id,
+    status: task.status,
+    startedAt: task.startedAt,
+  };
 }
 
-/**
- * 等待图片任务结果
- */
+/** 等待图片任务立即结算（支持 AbortSignal 立即中断） */
 export async function waitCanvasImageTaskResult(
   taskId: string,
   signal?: AbortSignal,
 ): Promise<{ images: GeneratedImage[] }> {
   const task = taskStore.get(taskId);
   if (!task) throw new Error('任务不存在');
+  if (signal?.aborted) throw abortError(signal);
 
-  while (task.status === 'pending' || task.status === 'running') {
-    await sleep(1800, signal);
-  }
+  if (!signal) return task.promise;
 
-  if (task.status === 'canceled') throw abortError(signal);
-  if (task.status === 'failed') {
-    throw new Error(task.error || '图片生成失败');
-  }
-
-  return task.result || { images: [] };
+  return new Promise<{ images: GeneratedImage[] }>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.promise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
-// ==================== 视频生成任务 ====================
-
-export interface CanvasVideoTask {
-  task_id: string;
-  status: TaskStatus;
-  result?: VideoTaskResponse;
-  error?: string;
-  startedAt: number;
-}
-
-const videoTaskStore = new Map<string, CanvasVideoTask>();
-const activeVideoPolls = new Set<string>();
-
-/** 清理过期的视频任务（保留 10 分钟） */
-function pruneVideoTasks(): void {
-  const now = Date.now();
-  for (const [id, task] of videoTaskStore) {
-    if (now - task.startedAt > 600_000) {
-      videoTaskStore.delete(id);
-      activeVideoPolls.delete(id);
-    }
-  }
-}
-
-export async function createCanvasVideoTask(
-  payload: VideoGenParams,
-  relay: RelayConfig,
-): Promise<CanvasVideoTask> {
-  pruneVideoTasks();
-  const taskId = genTaskId();
-  const task: CanvasVideoTask = {
-    task_id: taskId,
-    status: 'pending',
-    startedAt: Date.now(),
-  };
-  videoTaskStore.set(taskId, task);
-
-  (async () => {
-    try {
-      task.status = 'running';
-      const ctx = toRelayContext(relay);
-      const adapter = getAdapterForModel(ctx, payload.model);
-      const result = await adapter.generateVideo(ctx, payload);
-      task.status = 'succeeded';
-      task.result = result;
-    } catch (e) {
-      task.status = 'failed';
-      task.error = e instanceof Error ? e.message : '视频生成失败';
-    }
-  })();
-
-  return { ...task };
-}
-
-// ==================== 主控函数（仿照参考项目 runGenerator）====================
+// ==================== 主控函数 ====================
 
 export interface RunGeneratorResult {
   images: GeneratedImage[];
@@ -267,12 +151,6 @@ export interface RunGeneratorResult {
   error?: string;
 }
 
-/**
- * 运行图片生成器（仿照参考项目 runGenerator）
- *
- * 修复说明：原实现并发 count 个任务、每个任务又请求 n 张图，导致 N×N 重复。
- * 现改为：单次请求生成 count 张图（即把 count 作为 API 的 n 参数）。
- */
 export async function runGenerator(
   payload: ImageTaskPayload,
   relay: RelayConfig,
@@ -282,7 +160,6 @@ export async function runGenerator(
   const startedAt = Date.now();
 
   try {
-    // 单次请求生成 count 张图（合并到 n 参数），避免 N×N 翻倍
     opts?.onProgress?.('pending');
     const task = await createCanvasImageTask(
       { ...payload, n: count },
@@ -310,7 +187,7 @@ export async function runGenerator(
   }
 }
 
-// ==================== 日志记录（仿照参考项目）====================
+// ==================== 日志记录 ====================
 
 export interface GenerationLogEntry {
   id: string;
@@ -339,8 +216,14 @@ export function loadGenerationLogs(): GenerationLogEntry[] {
 export function saveGenerationLog(entry: GenerationLogEntry): void {
   try {
     const logs = loadGenerationLogs();
-    logs.unshift(entry);
-    if (logs.length > 100) logs.length = 100;
+    // 日志仅存元数据与非巨型 data URL，避免撑爆 localStorage 配额
+    const compactOutputs = entry.outputs.map((img) => ({
+      id: img.id,
+      url: img.url.startsWith('data:') ? '[inline-image]' : img.url,
+      revisedPrompt: img.revisedPrompt,
+    }));
+    logs.unshift({ ...entry, outputs: compactOutputs });
+    if (logs.length > 50) logs.length = 50;
     localStorage.setItem(LOG_KEY, JSON.stringify(logs));
   } catch {
     // 静默忽略
@@ -348,10 +231,12 @@ export function saveGenerationLog(entry: GenerationLogEntry): void {
 }
 
 export function clearGenerationLogs(): void {
-  localStorage.removeItem(LOG_KEY);
+  try {
+    localStorage.removeItem(LOG_KEY);
+  } catch {
+    // 静默忽略
+  }
 }
-
-// ==================== 工具函数 ====================
 
 export function nowMs(): number {
   return Date.now();

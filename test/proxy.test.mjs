@@ -292,3 +292,77 @@ test('allowlisted proxy requests do not follow or expose upstream redirects', as
   assert.equal(res.headers.has('location'), false);
   assert.match(res.body, /redirects are blocked/i);
 });
+
+test('handleProxyRequest strips browser cookies and upstream set-cookie headers', async () => {
+  const req = createRequest({
+    method: 'GET',
+    headers: {
+      'x-proxy-target': 'https://api.example.com',
+      cookie: 'session=secret-local-cookie',
+      authorization: 'Bearer ok',
+    },
+  });
+  const res = new MockResponse();
+  let receivedHeaders;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    receivedHeaders = init.headers;
+    return new Response('ok', {
+      status: 200,
+      headers: {
+        'content-type': 'text/plain',
+        'set-cookie': 'upstream=evil; HttpOnly',
+      },
+    });
+  };
+
+  try {
+    await handleProxyRequest(req, res, { allowedHosts: new Set(), timeoutMs: 5_000 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(receivedHeaders.cookie, undefined);
+  assert.equal(receivedHeaders.authorization, 'Bearer ok');
+  assert.equal(res.headers.has('set-cookie'), false);
+  assert.equal(res.statusCode, 200);
+});
+
+test('handleProxyRequest aborts upstream fetch when response closes prematurely', async () => {
+  const req = createRequest({
+    method: 'GET',
+    headers: { 'x-proxy-target': 'https://api.example.com' },
+  });
+  const closeListeners = new Set();
+  const res = new MockResponse();
+  res.writableEnded = false;
+  res.once = (event, fn) => {
+    if (event === 'close') closeListeners.add(fn);
+  };
+  res.removeListener = (event, fn) => {
+    if (event === 'close') closeListeners.delete(fn);
+  };
+  const originalEnd = res.end.bind(res);
+  res.end = (chunk) => {
+    res.writableEnded = true;
+    originalEnd(chunk);
+  };
+
+  let upstreamAborted = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => {
+      upstreamAborted = true;
+      reject(signal.reason);
+    });
+    for (const fn of [...closeListeners]) fn();
+  });
+
+  try {
+    await handleProxyRequest(req, res, { allowedHosts: new Set(), timeoutMs: 5_000 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(upstreamAborted, true);
+});

@@ -6,9 +6,9 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  globalIgnores(['dist', 'release']),
   {
-    files: ['*.mjs', 'test/**/*.mjs'],
+    files: ['*.mjs', 'test/**/*.mjs', 'electron/**/*.{mjs,cjs}'],
     extends: [js.configs.recommended],
     languageOptions: {
       globals: globals.node,

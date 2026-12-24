@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { applyAppPreferencesToDom, useAppPreferencesStore } from './appPreferencesStore';
 
 type Theme = 'light' | 'dark' | 'system';
 
@@ -20,7 +21,11 @@ function loadTheme(): Theme {
 }
 
 function saveTheme(theme: Theme) {
-  localStorage.setItem('ai-chat-theme', theme);
+  try {
+    localStorage.setItem('ai-chat-theme', theme);
+  } catch {
+    // 静默忽略受限存储异常
+  }
 }
 
 function getSystemTheme(): 'light' | 'dark' {
@@ -41,6 +46,7 @@ function applyTheme(resolved: 'light' | 'dark') {
   } else {
     root.classList.remove('dark');
   }
+  applyAppPreferencesToDom(useAppPreferencesStore.getState().prefs, resolved === 'dark');
 }
 
 applyTheme(resolveTheme(loadTheme()));

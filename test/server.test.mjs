@@ -19,6 +19,7 @@ before(async () => {
     '<!doctype html><html><body>app shell</body></html>',
   );
   await writeFile(path.join(distDir, 'assets', 'index-AbC123xy.js'), 'console.log("app")');
+  await writeFile(path.join(distDir, 'assets', 'bundle-AbC123xy.js'), 'const payload = "x".repeat(4096);\n'.repeat(60));
   await writeFile(path.join(distDir, 'favicon.svg'), '<svg></svg>');
 
   server = createAppServer({ distDir });
@@ -91,4 +92,27 @@ test('rejects encoded path traversal outside dist', async () => {
   });
 
   assert.equal(statusCode, 403);
+});
+
+test('supports ETag revalidation with 304 Not Modified', async () => {
+  const first = await fetch(`${baseUrl}/`);
+  assert.equal(first.status, 200);
+  const etag = first.headers.get('etag');
+  assert.ok(etag);
+
+  const second = await fetch(`${baseUrl}/`, {
+    headers: { 'if-none-match': etag },
+  });
+  assert.equal(second.status, 304);
+  assert.equal(await second.text(), '');
+});
+
+test('compresses large text assets when client accepts gzip', async () => {
+  const response = await fetch(`${baseUrl}/assets/bundle-AbC123xy.js`, {
+    headers: { 'accept-encoding': 'gzip' },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('vary'), 'Accept-Encoding');
+  assert.equal(response.headers.get('content-encoding'), 'gzip');
+  assert.match(await response.text(), /const payload/);
 });

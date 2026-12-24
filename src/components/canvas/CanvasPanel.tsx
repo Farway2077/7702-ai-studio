@@ -1,61 +1,76 @@
 import { useCanvasStore } from '../../store/canvasStore';
+import { CANVAS_TEMPLATES } from '../../config/canvasTemplates';
 import InfiniteCanvas from './InfiniteCanvas';
 
-export default function CanvasPanel() {
-  const { canvases, activeCanvasId, newCanvas } = useCanvasStore();
+interface CanvasPanelProps {
+  paletteOpen?: boolean;
+  onPaletteOpenChange?: (open: boolean) => void;
+}
+
+export default function CanvasPanel({
+  paletteOpen,
+  onPaletteOpenChange,
+}: CanvasPanelProps) {
+  const { canvases, activeCanvasId, newCanvas, createCanvasFromTemplate } = useCanvasStore();
   const activeCanvas = canvases.find((c) => c.id === activeCanvasId);
 
   if (!activeCanvas) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center relative overflow-hidden animate-fade-in">
-        <div className="relative z-10 text-center px-6">
-          <div className="relative inline-block mb-6">
-            <div
-              className="w-14 h-14 rounded-[var(--radius-lg)] flex items-center justify-center"
-              style={{ background: 'var(--surface-muted)', color: 'var(--accent)' }}
-            >
-              <svg className="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.6} d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM6 10h12M6 14h12M6 18h12" />
-              </svg>
-            </div>
-          </div>
-          <h1 className="text-xl font-semibold text-primary mb-2 tracking-tight">无限画布</h1>
-          <p className="text-sm text-secondary max-w-sm mx-auto leading-relaxed mb-6">
-            自由组织想法、图片、链接与 AI 灵感。
-            <br />
-            点击左侧「新画布」开始创作。
-          </p>
-          <button
-            onClick={newCanvas}
-            className="btn btn-primary"
+      <div className="flex-1 flex flex-col items-center justify-center relative overflow-y-auto px-6 py-10 animate-fade-in">
+        <div className="relative z-10 text-center max-w-2xl w-full">
+          <div
+            className="w-14 h-14 mx-auto mb-5 rounded-[18px] flex items-center justify-center text-white"
+            style={{
+              background: 'var(--accent-gradient)',
+              boxShadow: 'var(--shadow-glow)',
+            }}
           >
+            <svg className="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M4 5a1 1 0 011-1h5v5H4V5zm10 0h5a1 1 0 011 1v5h-6V5zM4 14h6v6H5a1 1 0 01-1-1v-5zm10 0h6v5a1 1 0 01-1 1h-5v-6z" />
+            </svg>
+          </div>
+          <h1 className="text-2xl font-bold text-primary mb-2 tracking-tight">7702 无限画布</h1>
+          <p className="text-sm text-secondary max-w-md mx-auto leading-relaxed mb-6">
+            空间化组织笔记、图片、分组与多模态 AI 节点流，支持连线上下文对话、生图与生视频。
+          </p>
+          <button type="button" onClick={() => newCanvas()} className="btn btn-primary mb-8">
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
             </svg>
-            创建新画布
+            新建空白画布
           </button>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+            {CANVAS_TEMPLATES.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                onClick={() => createCanvasFromTemplate(tpl.id)}
+                className="surface-strong hover:surface-hover rounded-[14px] p-4 transition-all hover:-translate-y-0.5 text-left"
+              >
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="text-xs font-semibold text-primary">{tpl.name}</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--accent-soft)] text-[var(--accent)]">
+                    {tpl.badge}
+                  </span>
+                </div>
+                <p className="text-[11px] text-tertiary leading-relaxed">{tpl.description}</p>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 animate-fade-in">
-      <div className="shrink-0 px-5 py-3 border-b border-default flex items-center justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-md surface-muted flex items-center justify-center">
-            <svg className="w-4 h-4 text-[var(--accent)]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM6 10h12M6 14h12M6 18h12" />
-            </svg>
-          </div>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-primary truncate">{activeCanvas.title}</p>
-            <p className="text-[11px] text-tertiary">{activeCanvas.nodes.length} 个卡片</p>
-          </div>
-        </div>
-      </div>
-
-      <InfiniteCanvas canvasId={activeCanvas.id} />
+    <div className="flex-1 flex flex-col min-h-0">
+      <InfiniteCanvas
+        key={activeCanvas.id}
+        canvasId={activeCanvas.id}
+        paletteOpenExternal={paletteOpen}
+        onPaletteOpenChange={onPaletteOpenChange}
+      />
     </div>
   );
 }
